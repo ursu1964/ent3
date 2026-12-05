@@ -43,11 +43,27 @@ invocations, model invocation, applicable tool records, lifecycle transitions, p
 terminal status, correlated logs, security-boundary verification, and resource cleanup evidence.
 Simulated or fabricated executions and direct host model CLI calls do not satisfy this obligation.
 
+## DA-003 — P00-T06 SF3 capability comparison
+
+| Field | Value |
+| --- | --- |
+| Source task | P00-T06 |
+| Status | **DEFERRED** |
+| Reason | ENT3 is an independent greenfield project and SF3 access is prohibited. |
+| Blocking scope | SF3 reuse, migration, and compatibility claims. |
+| Independent ENT3 implementation | **Not blocked**. |
+| Resolution | Conduct an explicitly authorized, evidence-based comparison using approved source evidence. No SF3 access is authorized by this register entry. |
+| Closure condition | An authorized capability comparison is completed, reviewed, and its evidence and conclusions are recorded without unsupported claims. |
+
+No SF3 capability, absence, reuse candidate, incompatibility, or migration fact may be asserted
+without the approved comparison evidence. DA-003 does not authorize access to SF3.
+
 ## Status and progression
 
-Neither DA-001 nor DA-002 is waived. P00-T02 is **PARTIAL — CONDITIONALLY ACCEPTED**: architecture
-and design work may proceed while these obligations remain tracked. DA-002 must be closed before
-final agent runtime acceptance.
+None of DA-001, DA-002, or DA-003 is waived. P00-T02 is **PARTIAL — CONDITIONALLY ACCEPTED** and
+P00-T06 is **PARTIAL — CONDITIONALLY ACCEPTED**. Independent ENT3 requirements/design work may
+proceed while these obligations remain tracked. DA-002 must be closed before final agent runtime
+acceptance. DA-003 blocks only SF3-dependent claims and work.
 
 P00-T03 and P00-T04 remain **PASS** as directed. This register does not modify or re-evaluate their
 deliverables.
