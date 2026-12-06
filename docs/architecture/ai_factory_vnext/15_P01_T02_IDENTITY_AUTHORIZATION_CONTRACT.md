@@ -307,7 +307,7 @@ implementation coverage and results are recorded in the P01-T02 completion repor
 | 6. Submission checks and immediate pre-action revalidation | `AuthorizationRevalidator` and `PolicyEngine.revalidate`; no API/worker execution boundary exists. | **PARTIAL — interface/evaluator implemented; runtime boundary integration pending** |
 | 7. External providers, state changes and untrusted tools denied | `provider_policy.py`, `governance.py`, `policy.py`; local policy tests only. Ollama was not invoked. | **PASS — contract policy scope; no provider/runtime invocation** |
 | 8. Threats, controls, residual risks and audit evidence | Sections 7–8; `audit.py` defines typed, redacted evidence. No persistent authoritative audit store. | **PARTIAL — schema/redaction implemented; storage/integrity pending** |
-| 9. Positive/negative tests and traceability specified | The remediation verification reports 81 passing unit/schema contract tests; completion report retains traceability for all 26 design cases. | **PASS — local tests only; integration cases remain pending** |
+| 9. Positive/negative tests and traceability specified | Original completion run reported 81 tests; P01-T03 evidence reconciliation reran the current suite with `rtk uv run --no-sync pytest -q`: 84 passed on the existing Python 3.12 `.venv`. | **PASS — 84 local tests; PostgreSQL/provider/runtime integration cases remain pending** |
 | 10. Owner review and separate task acceptance recorded | Owner accepted design and explicitly authorized implementation; final implementation acceptance remains open. | **PARTIAL — authorization recorded; final task acceptance pending** |
 
 “PASS” above is limited to the named local contracts and executed unit/schema contract tests. It does
@@ -427,6 +427,22 @@ Regression tests independently vary resource tenant/project from request context
 issue trusted principals with mismatched tenant/project scope. Each mismatch is denied, including
 requests with otherwise matching policy rules.
 
+### SEC-005 — Contradictory governance configuration
+
+**Root cause:** a contradictory read-only configuration could claim `read_only_tasks_only=True`
+while also setting `state_changing_actions_enabled=True` and raising the maximum tier to L3. Normal
+Pydantic construction rejects the contradiction, but a copied model can bypass Pydantic validation.
+
+**Correction and verified evidence:** `ExecutionConstraints.preserve_read_only_posture` rejects the
+normal contradictory constructor. Independently, `PolicyEngine` unconditionally denies every
+state-changing action before evaluating the configurable risk range, so a `model_copy(update=...)`
+object cannot authorize the action. `test_sec005_contradictory_l3_configuration_cannot_authorize_state_change`
+asserts both paths and passed in the 84-test current suite.
+
+**Disposition:** **RESOLVED for the local policy contract and regression-test scope.** This does not
+enable state-changing runtime actions; they remain disabled and require their separate approval and
+effect-verification gates.
+
 ### Remediation verification and disposition
 
 The original 26 security test specification IDs remain present and traceable. New adversarial tests
@@ -441,8 +457,30 @@ and replay; and principal/resource tenant/project mismatches.
 | SEC-002 — Caller-controlled strings could enter decision/audit evidence | **RESOLVED for typed decision and audit serialization** | `identifiers.py`, `decisions.py`, `audit.py`, `policy.py`; validation and serialization regression tests. |
 | SEC-003 — Stale approval snapshot could precede separate consumption | **PARTIALLY RESOLVED — local atomic service/store contract implemented; persistence guarantee OPEN** | `approvals.py`, `policy.py`; atomic in-memory test double and state/revision tests. Real transaction/race behavior remains a P01-T03 gate. |
 | SEC-004 — Resource boundary mismatch branches lacked tests | **RESOLVED** | `test_authorization.py`; independent resource and principal scope mismatch tests. |
+| SEC-005 — Contradictory L3/read-only settings could authorize state change | **RESOLVED for local policy contract** | `test_sec005_contradictory_l3_configuration_cannot_authorize_state_change`; normal construction rejects the contradiction and a validation-bypassing model copy still receives `STATE_CHANGING_DISABLED`. |
 
 P01-T03 must not accept persistence until real database tests prove concurrent single-use consumption,
 revocation-versus-consumption race outcomes, stale-revision rejection, transaction rollback without
 partial consumption/evidence, and audit/consumption atomicity. These gates require a persistent
 adapter and do not pass through the in-memory test double.
+
+### Current regression evidence and acceptance-ID reconciliation (2026-12-05)
+
+The current committed test suite was executed with `rtk uv run --no-sync pytest -q` using the existing
+`.venv` and the Python 3.12 interpreter. Result: **84 passed in 0.12s**. `--no-sync` prevented uv from
+installing or synchronizing dependencies. The passing suite includes:
+
+| Verified behavior | Test evidence |
+|---|---|
+| Trusted issuance is minted by `authenticate()` and provider-supplied validation ID is discarded. | `tests/unit/security/test_identity.py::test_id01_valid_human_identity_is_returned` |
+| Direct, reconstructed, copied, and modified security claims cannot authorize. | `tests/unit/security/test_identity.py::test_direct_principal_and_reconstructed_copy_have_no_trusted_issuance`; `tests/unit/security/test_authorization.py::test_fabricated_validation_id_and_reconstruction_cannot_authorize`; `test_modified_security_claim_copies_cannot_authorize` |
+| Approval preflight is non-consuming; immediate revalidation consumes once; subsequent replay denies. | `tests/unit/security/test_approvals.py::test_id13_approval_cannot_be_replayed` |
+| Contradictory read-only/L3 governance cannot authorize state change, including a validation-bypassing copy. | `tests/unit/security/test_authorization.py::test_sec005_contradictory_l3_configuration_cannot_authorize_state_change` |
+
+The project owner subsequently supplied the authoritative SEC-A01–SEC-A14 criteria. Their exact
+criterion-to-source/test/status mapping is recorded in the P01-T02 completion report's evidence
+reconciliation table. The mapped local criteria pass at the contract/unit scope stated there; passing
+84 tests is not by itself evidence for each criterion. SEC-A06/A07 remain limited to the local
+store-contract/memory-double scope; PostgreSQL concurrency, atomicity, rollback and durability remain
+open under SEC-003 and are mandatory P01-T03 gates. Provider/runtime integration obligations remain
+open as well.

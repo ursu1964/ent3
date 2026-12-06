@@ -37,7 +37,7 @@ class MemoryApprovalStore:
         return self.record
 
     def validate_and_consume(
-        self, approval_id, scope, *, now, expected_revision=None
+        self, approval_id, scope, *, now, expected_revision=None, principal=None
     ) -> ApprovalConsumptionResult:
         with self.lock:
             record = self.get(approval_id)
@@ -58,7 +58,10 @@ class MemoryApprovalStore:
                 return ApprovalConsumptionResult(
                     outcome=ApprovalConsumptionOutcome.POLICY_VERSION_MISMATCH
                 )
-            if self._scope(record) != scope:
+            if (
+                self._scope(record).model_copy(update={"correlation_id": scope.correlation_id})
+                != scope
+            ):
                 return ApprovalConsumptionResult(outcome=ApprovalConsumptionOutcome.SCOPE_MISMATCH)
             if now.tzinfo is None or now.utcoffset() is None or now >= record.expires_at:
                 return ApprovalConsumptionResult(outcome=ApprovalConsumptionOutcome.EXPIRED)
@@ -95,7 +98,8 @@ class MemoryApprovalStore:
             approver.kind is PrincipalKind.HUMAN
             and approver.subject == "approver-1"
             and self.record is not None
-            and self._scope(self.record) == scope
+            and self._scope(self.record).model_copy(update={"correlation_id": scope.correlation_id})
+            == scope
         )
 
     @staticmethod
@@ -105,6 +109,9 @@ class MemoryApprovalStore:
             tenant_id=record.tenant_id,
             project_id=record.project_id,
             task_id=record.task_id,
+            execution_id=record.execution_id,
+            action_attempt_id=record.action_attempt_id,
+            idempotency_key=record.idempotency_key,
             action=record.action,
             resource_id=record.resource_id,
             policy_version=record.policy_version,
@@ -373,3 +380,12 @@ def test_atomic_consumption_increments_revision_and_rejects_repeated_use(
     assert first.outcome is ApprovalConsumptionOutcome.CONSUMED
     assert first.revision == record.revision + 1
     assert second.outcome is ApprovalConsumptionOutcome.REPLAYED
+
+
+def test_historical_consumption_is_evidence_without_a_fresh_permit() -> None:
+    result = ApprovalConsumptionResult(
+        outcome=ApprovalConsumptionOutcome.CONSUMED,
+        consumption_id="consumption-1",
+        historical=True,
+    )
+    assert not result.consumed

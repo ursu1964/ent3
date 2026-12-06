@@ -9,8 +9,19 @@ description = "ENT3 governed AI task execution platform"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "alembic==1.20.1",
+    "cryptography>=46,<47",
     "pydantic>=2.12,<3",
+    "psycopg[binary]==3.3.9",
+    "sqlalchemy==2.1.10",
 ]
+
+[project.scripts]
+ent3-generation-anchor = "ent3.persistence.generation_anchor:main"
+ent3-recovery-authority = "ent3.persistence.recovery_service:recovery_service_main"
+ent3-recovery-admin = "ent3.persistence.owner_authorization:owner_admin_main"
+ent3-backup = "ent3.persistence.backup:main"
+ent3-backup-authority = "ent3.persistence.backup_signer:main"
 
 [dependency-groups]
 dev = [
@@ -38,6 +49,9 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"migrations/versions/*.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"

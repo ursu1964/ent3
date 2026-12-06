@@ -44,6 +44,9 @@ class AuthorizationRequest(BaseModel):
     resource: object | None = None
     correlation_id: str
     task_id: str | None = None
+    execution_id: str | None = None
+    action_attempt_id: str | None = None
+    idempotency_key: str | None = None
     approval_id: str | None = None
     data_class: str | None = None
 
@@ -273,11 +276,15 @@ class PolicyEngine:
                     tenant_id=request.tenant_id,
                     project_id=request.project_id,
                     task_id=request.task_id,
+                    execution_id=request.execution_id,
+                    action_attempt_id=request.action_attempt_id,
+                    idempotency_key=request.idempotency_key,
                     action=action.value,
                     resource_id=resource.resource_id,
                     policy_version=self._policy_version,
                 ),
                 now=now,
+                principal=principal,
             )
             if not check.valid:
                 return self._decision(
@@ -342,6 +349,9 @@ class PolicyEngine:
             request.tenant_id,
             request.project_id,
             request.task_id,
+            request.execution_id,
+            request.action_attempt_id,
+            request.idempotency_key,
             request.approval_id,
         )
         if not all(is_canonical_identifier(value) for value in required):

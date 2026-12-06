@@ -33,9 +33,13 @@ class ApprovalRequest(BaseModel):
     tenant_id: CanonicalIdentifier
     project_id: CanonicalIdentifier
     task_id: CanonicalIdentifier
+    execution_id: CanonicalIdentifier | None = None
+    action_attempt_id: CanonicalIdentifier | None = None
+    idempotency_key: CanonicalIdentifier | None = None
     action: Action
     resource_id: CanonicalIdentifier
     policy_version: CanonicalIdentifier
+    correlation_id: CanonicalIdentifier | None = None
     expires_at: datetime
     status: ApprovalStatus = ApprovalStatus.PENDING
     revision: int = Field(default=0, ge=0)
@@ -61,6 +65,10 @@ class ApprovalScope(BaseModel):
     tenant_id: CanonicalIdentifier
     project_id: CanonicalIdentifier
     task_id: CanonicalIdentifier
+    execution_id: CanonicalIdentifier | None = None
+    action_attempt_id: CanonicalIdentifier | None = None
+    idempotency_key: CanonicalIdentifier | None = None
+    correlation_id: CanonicalIdentifier | None = None
     action: Action
     resource_id: CanonicalIdentifier
     policy_version: CanonicalIdentifier
@@ -86,6 +94,9 @@ class ApprovalConsumptionOutcome(StrEnum):
     REPLAYED = "replayed"
     STALE_REVISION = "stale_revision"
     NO_REMAINING_USAGE = "no_remaining_usage"
+    IDEMPOTENCY_CONFLICT = "idempotency_conflict"
+    IDENTITY_STALE = "identity_stale"
+    RECOVERY_BLOCKED = "recovery_blocked"
 
 
 class ApprovalConsumptionResult(BaseModel):
@@ -94,10 +105,12 @@ class ApprovalConsumptionResult(BaseModel):
     outcome: ApprovalConsumptionOutcome
     approver_id: CanonicalIdentifier | None = None
     revision: int | None = Field(default=None, ge=0)
+    consumption_id: str | None = None
+    historical: bool = False
 
     @property
     def consumed(self) -> bool:
-        return self.outcome is ApprovalConsumptionOutcome.CONSUMED
+        return self.outcome is ApprovalConsumptionOutcome.CONSUMED and not self.historical
 
 
 class ApprovalTransition(BaseModel):
@@ -138,6 +151,7 @@ class ApprovalStore(Protocol):
         *,
         now: datetime,
         expected_revision: int | None = None,
+        principal: AuthenticatedPrincipal | None = None,
     ) -> ApprovalConsumptionResult:
         """Atomically validate current authority and consume it in one transaction.
 
@@ -229,10 +243,11 @@ class ApprovalService:
         scope: ApprovalScope,
         *,
         now: datetime,
+        principal: AuthenticatedPrincipal | None = None,
     ) -> ApprovalValidation:
         if now.tzinfo is None or now.utcoffset() is None:
             return ApprovalValidation(valid=False, reason="invalid_timestamp")
-        result = self._store.validate_and_consume(approval_id, scope, now=now)
+        result = self._store.validate_and_consume(approval_id, scope, now=now, principal=principal)
         return ApprovalValidation(
             valid=result.consumed,
             reason=None if result.consumed else result.outcome.value,
