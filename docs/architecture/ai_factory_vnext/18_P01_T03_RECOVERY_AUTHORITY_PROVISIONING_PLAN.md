@@ -1,12 +1,13 @@
 # P01-T03 Development Recovery Authority Provisioning Plan
 
-Status: historical proposal (2026-12-05), superseded by Part 4B in
-`19_P01_T03_RECOVERY_AND_BACKUP_APPROVAL_PACKAGES.md`. No permanent OS identity, key, service, or
+Status: historical proposal (2026-12-05), superseded by Part 4B and OP-02A identity/socket
+reconciliation in `19_P01_T03_RECOVERY_AND_BACKUP_APPROVAL_PACKAGES.md`. No permanent OS identity, key, service, or
 database recovery role was provisioned. The `recovery_blocked` placeholder has since been replaced
 by the controlled consumption implementation and passed isolated PostgreSQL integration; permanent
 recovery-authority acceptance is still pending. The paths, commands and key-generation ceremony below
-are historical and must not be used for provisioning. Use the Part 4B package's current interfaces
-and owner-reviewed staged procedure instead.
+are historical and must not be used for provisioning. Use the Part 4B/OP-02A package's current
+interfaces, identity matrix and owner-reviewed staged procedure instead. The commands below remain
+historical evidence, not active provisioning instructions.
 
 ## Trust boundary
 

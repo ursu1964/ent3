@@ -6,18 +6,21 @@ This module never writes a plaintext dump. PostgreSQL dump bytes are piped direc
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
 import stat
 import subprocess
-import tempfile
+import threading
 import tomllib
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,13 +43,284 @@ from ent3.persistence.backup_manifest import (
 from ent3.persistence.backup_signer import (
     ManifestSignerClient,
     key_id,
-    load_pinned_public_key,
     verify_manifest_signature,
+)
+from ent3.persistence.backup_volume import (
+    BackupVolumeGuard,
+    directory_fd_mount_id,
+    verify_backup_volume_identity,
 )
 
 
 class BackupError(RuntimeError):
     """Backup preflight, integrity, or publication failed closed."""
+
+
+_LOGGER = logging.getLogger(__name__)
+_MIB = 1024 * 1024
+_GIB = 1024 * 1024 * 1024
+_BACKUP_SET_INODES = 7  # stage directory, dump, signature, manifest, two sums, set index
+
+
+@dataclass(frozen=True, slots=True)
+class CapacityPolicy:
+    warning_bytes: int
+    maximum_aggregate_bytes: int
+    minimum_free_bytes: int
+    minimum_free_inodes: int
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateUsage:
+    bytes_used: int
+    regular_files: int
+
+
+@dataclass(frozen=True, slots=True)
+class CapacityReservation:
+    initial_usage_bytes: int
+    maximum_output_bytes: int
+    warning: bool
+
+
+def capacity_reservation(
+    *,
+    aggregate_bytes: int,
+    free_bytes: int,
+    free_inodes: int,
+    policy: CapacityPolicy,
+    future_inodes: int = _BACKUP_SET_INODES,
+) -> CapacityReservation:
+    """Compute a fail-closed output budget that preserves aggregate and free-space limits."""
+    if (
+        policy.warning_bytes <= 0
+        or policy.maximum_aggregate_bytes <= 0
+        or policy.warning_bytes > policy.maximum_aggregate_bytes
+        or policy.minimum_free_bytes <= 0
+        or policy.minimum_free_inodes <= 0
+        or future_inodes <= 0
+    ):
+        raise BackupError("capacity policy is malformed")
+    values = (aggregate_bytes, free_bytes, free_inodes, future_inodes)
+    if any(value < 0 for value in values):
+        raise BackupError("capacity evidence contains a negative value")
+    if aggregate_bytes > policy.maximum_aggregate_bytes:
+        raise BackupError("aggregate backup storage already exceeds its maximum")
+    if free_bytes < policy.minimum_free_bytes:
+        raise BackupError("backup filesystem is below the required free-space reserve")
+    if free_inodes < policy.minimum_free_inodes + future_inodes:
+        raise BackupError("backup filesystem lacks the required free-inode reserve")
+    aggregate_budget = policy.maximum_aggregate_bytes - aggregate_bytes
+    free_space_budget = free_bytes - policy.minimum_free_bytes
+    maximum_output_bytes = min(aggregate_budget, free_space_budget)
+    if maximum_output_bytes <= 0:
+        raise BackupError("no output capacity remains after required reserves")
+    return CapacityReservation(
+        initial_usage_bytes=aggregate_bytes,
+        maximum_output_bytes=maximum_output_bytes,
+        warning=aggregate_bytes >= policy.warning_bytes,
+    )
+
+
+class CapacityGuard:
+    """Enforce per-operation byte/inode budgets against an open filesystem descriptor."""
+
+    def __init__(
+        self,
+        *,
+        root_fd: int,
+        policy: CapacityPolicy,
+        reservation: CapacityReservation,
+        capacity_reader: Callable[[int], Any] = os.fstatvfs,
+    ) -> None:
+        self.root_fd = root_fd
+        self.policy = policy
+        self.reservation = reservation
+        self.capacity_reader = capacity_reader
+        self.bytes_written = 0
+        self.pending_inodes = _BACKUP_SET_INODES
+        self._warning_reported = reservation.warning
+        self._root_identity = self._directory_identity(root_fd)
+        self._directory_identities: dict[int, tuple[int, int, int]] = {
+            root_fd: self._root_identity
+        }
+        self._output_identities: dict[int, tuple[int, int]] = {}
+        self.ensure_capacity(future_inodes=_BACKUP_SET_INODES)
+
+    @classmethod
+    def prepare(
+        cls,
+        root_fd: int,
+        config: BackupConfig,
+        *,
+        capacity_reader: Callable[[int], Any] = os.fstatvfs,
+    ) -> CapacityGuard:
+        policy = CapacityPolicy(
+            warning_bytes=config.aggregate_warning_bytes,
+            maximum_aggregate_bytes=config.aggregate_max_bytes,
+            minimum_free_bytes=config.minimum_free_after_bytes,
+            minimum_free_inodes=config.minimum_free_inodes,
+        )
+        usage = scan_aggregate_usage(root_fd)
+        try:
+            stats = capacity_reader(root_fd)
+        except OSError as exc:
+            raise BackupError("backup filesystem capacity is unavailable") from exc
+        free_bytes = int(stats.f_bavail) * int(stats.f_frsize)
+        reservation = capacity_reservation(
+            aggregate_bytes=usage.bytes_used,
+            free_bytes=free_bytes,
+            free_inodes=int(stats.f_favail),
+            policy=policy,
+        )
+        if reservation.warning:
+            _LOGGER.warning(
+                "aggregate backup storage reached warning threshold: %d bytes",
+                usage.bytes_used,
+            )
+        return cls(
+            root_fd=root_fd,
+            policy=policy,
+            reservation=reservation,
+            capacity_reader=capacity_reader,
+        )
+
+    @property
+    def remaining_output_bytes(self) -> int:
+        return self.reservation.maximum_output_bytes - self.bytes_written
+
+    def ensure_capacity(self, *, next_bytes: int = 0, future_inodes: int = 0) -> None:
+        if next_bytes < 0 or future_inodes < 0:
+            raise BackupError("negative capacity reservation is invalid")
+        if self.bytes_written + next_bytes > self.reservation.maximum_output_bytes:
+            raise BackupError("backup output would exceed the reserved aggregate capacity")
+        try:
+            stats = self.capacity_reader(self.root_fd)
+        except OSError as exc:
+            raise BackupError("backup filesystem capacity is unavailable") from exc
+        free_bytes = int(stats.f_bavail) * int(stats.f_frsize)
+        free_inodes = int(stats.f_favail)
+        if int(stats.f_frsize) <= 0:
+            raise BackupError("backup filesystem reports an invalid fragment size")
+        if free_bytes < self.policy.minimum_free_bytes + next_bytes:
+            raise BackupError("backup output would breach the free-space reserve")
+        if free_inodes < self.policy.minimum_free_inodes + future_inodes:
+            raise BackupError("backup operation would breach the free-inode reserve")
+
+    def write(self, fd: int, payload: bytes | memoryview) -> None:
+        self._verify_output_descriptor(fd)
+        view = memoryview(payload)
+        while view:
+            self.ensure_capacity(next_bytes=len(view))
+            try:
+                written = os.write(fd, view)
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+                    raise BackupError("backup filesystem ran out of reserved capacity") from exc
+                raise
+            if written <= 0:
+                raise BackupError("backup output write made no progress")
+            self.bytes_written += written
+            view = view[written:]
+            self.ensure_capacity()
+
+    def register_directory(self, fd: int) -> None:
+        metadata = os.fstat(fd)
+        identity = self._directory_identity(fd)
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o700
+            or metadata.st_dev != os.fstat(self.root_fd).st_dev
+            or identity[2] != self._root_identity[2]
+        ):
+            raise BackupError("staging descriptor is outside the pinned backup filesystem")
+        self._directory_identities[fd] = identity
+
+    def register_output(self, fd: int, directory_fd: int) -> None:
+        expected_directory = self._directory_identities.get(directory_fd)
+        if (
+            expected_directory is None
+            or self._directory_identity(directory_fd) != expected_directory
+        ):
+            raise BackupError("output parent is not a registered pinned backup directory")
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_dev != expected_directory[0]
+            or directory_fd_mount_id(fd) != expected_directory[2]
+        ):
+            raise BackupError("output descriptor is not bound to the pinned backup directory")
+        self._output_identities[fd] = (metadata.st_dev, metadata.st_ino)
+
+    def close_output(self, fd: int) -> None:
+        self._output_identities.pop(fd, None)
+        os.close(fd)
+
+    def _verify_output_descriptor(self, fd: int) -> None:
+        expected = self._output_identities.get(fd)
+        if expected is None:
+            raise BackupError("subprocess output descriptor is not registered")
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or (metadata.st_dev, metadata.st_ino) != expected
+            or metadata.st_dev != self._root_identity[0]
+        ):
+            raise BackupError("subprocess output descriptor changed identity")
+
+    @staticmethod
+    def _directory_identity(fd: int) -> tuple[int, int, int]:
+        metadata = os.fstat(fd)
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise BackupError("capacity descriptor is not a directory")
+        return metadata.st_dev, metadata.st_ino, directory_fd_mount_id(fd)
+
+    def before_inode_creation(self) -> None:
+        if self.pending_inodes <= 0:
+            raise BackupError("backup set inode reservation was exhausted")
+        self.ensure_capacity(future_inodes=self.pending_inodes)
+
+    def inode_created(self) -> None:
+        if self.pending_inodes <= 0:
+            raise BackupError("backup set created more inodes than reserved")
+        self.pending_inodes -= 1
+
+    def verify_complete(self) -> AggregateUsage:
+        if self.pending_inodes != 0:
+            raise BackupError("backup set did not use its complete inode reservation")
+        usage = scan_aggregate_usage(self.root_fd)
+        if usage.bytes_used > self.policy.maximum_aggregate_bytes:
+            raise BackupError("aggregate backup storage exceeded its maximum")
+        if usage.bytes_used != self.reservation.initial_usage_bytes + self.bytes_written:
+            raise BackupError("aggregate backup storage changed unexpectedly during execution")
+        self.ensure_capacity()
+        self._warn_if_threshold(usage)
+        return usage
+
+    def verify_progress(self) -> AggregateUsage:
+        usage = scan_aggregate_usage(self.root_fd)
+        if usage.bytes_used > self.policy.maximum_aggregate_bytes:
+            raise BackupError("aggregate backup storage exceeded its maximum")
+        if usage.bytes_used != self.reservation.initial_usage_bytes + self.bytes_written:
+            raise BackupError("backup output grew outside the bounded writer")
+        self.ensure_capacity()
+        self._warn_if_threshold(usage)
+        return usage
+
+    def _warn_if_threshold(self, usage: AggregateUsage) -> None:
+        if usage.bytes_used >= self.policy.warning_bytes and not self._warning_reported:
+            _LOGGER.warning(
+                "aggregate backup storage reached warning threshold: %d bytes",
+                usage.bytes_used,
+            )
+            self._warning_reported = True
 
 
 class BackupTarget(BaseModel):
@@ -90,7 +364,25 @@ class BackupConfig(BaseModel):
     approved_host: str
     approved_port: Annotated[int, Field(ge=1, le=65535)]
     approved_database: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,62}$")]
+    backup_mountpoint: Path
     backup_root: Path
+    expected_filesystem_type: Literal["ext4"]
+    expected_filesystem_uuid: str | None = None
+    expected_mapper_name: Literal["ent3-backup-vault"]
+    expected_luks_type: Literal["LUKS2"]
+    expected_luks_uuid: str | None = None
+    expected_partition_partuuid: str
+    expected_disk_by_id: Literal["/dev/disk/by-id/nvme-eui.e8238fa6bf530001001b448b4ab98907"]
+    expected_mount_options: Literal["rw,nodev,nosuid,noexec"]
+    expected_service_uid: Literal[993]
+    expected_service_gid: Literal[980]
+    minimum_free_after_bytes: Literal[214748364800]
+    minimum_free_inodes: Literal[10000]
+    aggregate_warning_bytes: Literal[53687091200]
+    aggregate_max_bytes: Literal[107374182400]
+    retention_days: Literal[14]
+    automatic_deletion: Literal[False]
+    automatic_scheduling: Literal[False]
     age_recipient_file: Path
     signer_socket: Path
     manifest_public_key_file: Path
@@ -100,6 +392,27 @@ class BackupConfig(BaseModel):
     psql_binary: str = "psql"
     age_binary: str = "age"
     require_quiescent: bool = True
+
+    @field_validator("expected_filesystem_uuid", "expected_luks_uuid")
+    @classmethod
+    def canonical_optional_uuid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return str(UUID(value))
+        except ValueError as exc:
+            raise ValueError("configured storage UUID is malformed") from exc
+
+    @field_validator("expected_partition_partuuid")
+    @classmethod
+    def canonical_partition_uuid(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except ValueError as exc:
+            raise ValueError("configured partition PARTUUID is malformed") from exc
+        if canonical != "4dec5dac-a0a7-4f2c-8f47-ca4d6a563e93":
+            raise ValueError("configured partition PARTUUID is not the approved target")
+        return canonical
 
     @field_validator("approved_host")
     @classmethod
@@ -129,6 +442,17 @@ class BackupConfig(BaseModel):
             or self.manifest_public_key_file.is_symlink()
         ):
             raise BackupError("pinned manifest public key is unavailable or unsafe")
+
+    def validate_operational(self) -> None:
+        """Reject review templates until all provisioned storage UUIDs are pinned."""
+        if self.backup_mountpoint != Path("/srv/ent3-backups"):
+            raise BackupError("backup mountpoint differs from the approved path")
+        if self.backup_root != Path("/srv/ent3-backups/postgres"):
+            raise BackupError("backup root differs from the approved path")
+        if self.expected_filesystem_uuid is None or self.expected_luks_uuid is None:
+            raise BackupError("storage UUIDs are unset; operational backup is disabled")
+        if self.expected_filesystem_uuid == self.expected_luks_uuid:
+            raise BackupError("filesystem and LUKS UUIDs must be distinct")
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,9 +488,13 @@ class BackupBackend(Protocol):
 
     def snapshot(self) -> AbstractContextManager[SnapshotEvidence]: ...
 
-    def dump_encrypted(self, evidence: SnapshotEvidence, destination: Path) -> tuple[int, int]: ...
+    def dump_encrypted(
+        self, evidence: SnapshotEvidence, destination_fd: int, capacity: CapacityGuard
+    ) -> tuple[int, int]: ...
 
-    def encrypt_manifest(self, manifest: bytes, destination: Path) -> int: ...
+    def encrypt_manifest(
+        self, manifest: bytes, destination_fd: int, capacity: CapacityGuard
+    ) -> int: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,7 +615,9 @@ class PostgresAgeBackend:
         finally:
             connection.close()
 
-    def dump_encrypted(self, evidence: SnapshotEvidence, destination: Path) -> tuple[int, int]:
+    def dump_encrypted(
+        self, evidence: SnapshotEvidence, destination_fd: int, capacity: CapacityGuard
+    ) -> tuple[int, int]:
         self.config.target.validate_approved_target(
             approved_host=self.config.approved_host,
             approved_port=self.config.approved_port,
@@ -323,90 +653,167 @@ class PostgresAgeBackend:
             "--recipients-file",
             str(self.config.age_recipient_file),
         ]
-        destination_fd = os.open(
-            destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
         dump_process: subprocess.Popen[bytes] | None = None
         age_process: subprocess.Popen[bytes] | None = None
-        plaintext_size = 0
+        plaintext_size = [0]
+        pump_errors: list[BaseException] = []
+        pump_thread: threading.Thread | None = None
         try:
-            with os.fdopen(destination_fd, "wb", closefd=True) as encrypted_stream:
-                dump_process = subprocess.Popen(
-                    dump_arguments,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    env=password_env,
+            dump_process = subprocess.Popen(
+                dump_arguments,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=password_env,
+            )
+            if dump_process.stdout is None:
+                raise BackupError("pg_dump pipe could not be established")
+            age_process = subprocess.Popen(
+                age_arguments,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env={"PATH": password_env["PATH"], "LC_ALL": "C"},
+            )
+            if age_process.stdin is None or age_process.stdout is None:
+                raise BackupError("age pipe could not be established")
+
+            def pump_dump_stream() -> None:
+                try:
+                    assert dump_process is not None and dump_process.stdout is not None
+                    assert age_process is not None and age_process.stdin is not None
+                    while chunk := dump_process.stdout.read(64 * 1024):
+                        age_process.stdin.write(chunk)
+                        plaintext_size[0] += len(chunk)
+                    age_process.stdin.close()
+                except BaseException as exc:
+                    pump_errors.append(exc)
+                    if age_process is not None and age_process.stdin is not None:
+                        try:
+                            age_process.stdin.close()
+                        except OSError:
+                            pass
+
+            pump_thread = threading.Thread(target=pump_dump_stream, daemon=True)
+            pump_thread.start()
+            while True:
+                remaining = capacity.remaining_output_bytes
+                read_size = min(64 * 1024, max(1, remaining))
+                chunk = age_process.stdout.read(read_size)
+                if not chunk:
+                    break
+                capacity.write(destination_fd, chunk)
+            pump_thread.join()
+            age_process.stdout.close()
+            dump_process.stdout.close()
+            age_status = age_process.wait()
+            dump_status = dump_process.wait()
+            os.fsync(destination_fd)
+            if pump_errors:
+                raise BackupError("pg_dump stream failed while encrypting backup") from (
+                    pump_errors[0]
                 )
-                if dump_process.stdout is None:
-                    raise BackupError("pg_dump pipe could not be established")
-                age_process = subprocess.Popen(
-                    age_arguments,
-                    stdin=subprocess.PIPE,
-                    stdout=encrypted_stream,
-                    stderr=subprocess.DEVNULL,
-                    env={"PATH": password_env["PATH"], "LC_ALL": "C"},
-                )
-                if age_process.stdin is None:
-                    raise BackupError("age input pipe could not be established")
-                while chunk := dump_process.stdout.read(1024 * 1024):
-                    age_process.stdin.write(chunk)
-                    plaintext_size += len(chunk)
-                age_process.stdin.close()
-                dump_process.stdout.close()
-                age_status = age_process.wait()
-                dump_status = dump_process.wait()
-                encrypted_stream.flush()
-                os.fsync(encrypted_stream.fileno())
             if dump_status != 0 or age_status != 0:
                 raise BackupError("pg_dump or age exited unsuccessfully")
-            if destination.stat().st_size <= 0:
+            if os.fstat(destination_fd).st_size <= 0:
                 raise BackupError("encrypted dump output is empty")
-            if plaintext_size <= 0:
+            if plaintext_size[0] <= 0:
                 raise BackupError("pg_dump produced an empty archive")
-            return 0, plaintext_size
-        except Exception:
+            return 0, plaintext_size[0]
+        except BaseException:
             for process in (age_process, dump_process):
-                if process is not None and process.poll() is None:
-                    process.kill()
-                    process.wait()
-            destination.unlink(missing_ok=True)
+                _terminate_subprocess(process)
+            if pump_thread is not None:
+                pump_thread.join()
+            for stream in (
+                dump_process.stdout if dump_process is not None else None,
+                age_process.stdin if age_process is not None else None,
+                age_process.stdout if age_process is not None else None,
+            ):
+                if stream is not None:
+                    stream.close()
             raise
 
-    def encrypt_manifest(self, manifest: bytes, destination: Path) -> int:
+    def encrypt_manifest(
+        self, manifest: bytes, destination_fd: int, capacity: CapacityGuard
+    ) -> int:
         age_binary = shutil.which(self.config.age_binary)
         if age_binary is None:
             raise BackupError("age is unavailable")
-        destination_fd = os.open(
-            destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
+        process: subprocess.Popen[bytes] | None = None
+        input_errors: list[BaseException] = []
+        writer: threading.Thread | None = None
         try:
-            with os.fdopen(destination_fd, "wb", closefd=True) as stream:
-                result = subprocess.run(
-                    [
-                        age_binary,
-                        "--encrypt",
-                        "--recipients-file",
-                        str(self.config.age_recipient_file),
-                    ],
-                    input=manifest,
-                    stdout=stream,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                    timeout=30,
-                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"},
-                )
-                stream.flush()
-                os.fsync(stream.fileno())
-            if result.returncode != 0 or destination.stat().st_size == 0:
+            process = subprocess.Popen(
+                [
+                    age_binary,
+                    "--encrypt",
+                    "--recipients-file",
+                    str(self.config.age_recipient_file),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"},
+            )
+            if process.stdin is None or process.stdout is None:
+                raise BackupError("age manifest pipes could not be established")
+
+            def feed_manifest() -> None:
+                try:
+                    assert process is not None and process.stdin is not None
+                    process.stdin.write(manifest)
+                    process.stdin.close()
+                except BaseException as exc:
+                    input_errors.append(exc)
+                    if process is not None and process.stdin is not None:
+                        try:
+                            process.stdin.close()
+                        except OSError:
+                            pass
+
+            writer = threading.Thread(target=feed_manifest, daemon=True)
+            writer.start()
+            while True:
+                remaining = capacity.remaining_output_bytes
+                chunk = process.stdout.read(min(64 * 1024, max(1, remaining)))
+                if not chunk:
+                    break
+                capacity.write(destination_fd, chunk)
+            writer.join()
+            process.stdout.close()
+            result = process.wait()
+            os.fsync(destination_fd)
+            if input_errors:
+                raise BackupError("age manifest input failed") from input_errors[0]
+            if result != 0 or os.fstat(destination_fd).st_size == 0:
                 raise BackupError("age failed to encrypt the manifest")
             return 0
-        except Exception:
-            destination.unlink(missing_ok=True)
+        except BaseException:
+            _terminate_subprocess(process)
+            if writer is not None:
+                writer.join()
+            if process is not None:
+                for stream in (process.stdin, process.stdout):
+                    if stream is not None:
+                        stream.close()
             raise
+
+
+def _terminate_subprocess(process: subprocess.Popen[bytes] | None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        process.wait()
 
 
 class BackupService:
@@ -419,40 +826,91 @@ class BackupService:
         backend: BackupBackend,
         signer: ManifestSignerClient,
         public_key: Ed25519PublicKey,
+        capacity_factory: Callable[[int, BackupConfig], CapacityGuard] | None = None,
     ) -> None:
         self.config = config
         self.backend = backend
         self.signer = signer
         self.public_key = public_key
+        self.capacity_factory = capacity_factory or CapacityGuard.prepare
         if key_id(public_key) != config.expected_signer_key_id:
             raise BackupError("configured manifest public key does not match its pin")
 
     def create(self, *, backup_id: UUID | None = None) -> BackupResult:
+        del backup_id
+        raise BackupError("operational backup execution is disabled pending MNT-I04 acceptance")
+
+    def _create_synthetic_for_test(self, *, backup_id: UUID | None = None) -> BackupResult:
+        """Explicit isolated-test seam; never used by the operational CLI or systemd unit."""
+        if isinstance(self.backend, PostgresAgeBackend):
+            raise BackupError("synthetic test seam cannot execute the PostgreSQL backend")
+        with BackupVolumeGuard.open_test_root(self.config.backup_root) as guard:
+            return self._create_with_guard(guard, backup_id=backup_id, synthetic_test_only=True)
+
+    def _create_with_guard(
+        self,
+        guard: BackupVolumeGuard,
+        *,
+        backup_id: UUID | None = None,
+        synthetic_test_only: bool = False,
+    ) -> BackupResult:
+        """Internal descriptor writer; production use requires accepted MNT-I04 integration."""
+        if guard.backup_root != self.config.backup_root:
+            raise BackupError("pinned backup root differs from configured destination")
+        if not guard.identity_verified and not synthetic_test_only:
+            raise BackupError("backup volume guard lacks verified mount identity")
+        if isinstance(self.backend, PostgresAgeBackend):
+            raise BackupError(
+                "PostgreSQL backup remains disabled pending MNT-I04 acceptance"
+            )
         self.config.validate_runtime()
         versions = dict(self.backend.preflight())
         target_id = backup_id or uuid4()
-        final_path = self.config.backup_root / str(target_id)
-        with _exclusive_job_lock(self.config.backup_root):
-            if final_path.exists() or final_path.is_symlink():
+        final_name = str(target_id)
+        final_path = self.config.backup_root / final_name
+        root_fd = guard.root_fd
+        guard.revalidate()
+        with _exclusive_job_lock_fd(root_fd):
+            capacity = self.capacity_factory(root_fd, self.config)
+            if _entry_exists(root_fd, final_name):
                 raise BackupError("backup ID already exists; existing backup was preserved")
-            staging_path = Path(
-                tempfile.mkdtemp(prefix=f".staging-{target_id}-", dir=self.config.backup_root)
-            )
+            staging_name = f".staging-{target_id}-{uuid4().hex}"
+            capacity.before_inode_creation()
+            os.mkdir(staging_name, 0o700, dir_fd=root_fd)
+            capacity.inode_created()
             try:
+                stage_fd = os.open(
+                    staging_name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=root_fd,
+                )
+            except Exception:
+                _remove_unpinned_stage_if_owned(root_fd, staging_name)
+                raise
+            published = False
+            try:
+                capacity.register_directory(stage_fd)
+                guard.revalidate()
                 dump_name = f"{target_id}.dump.age"
                 manifest_cipher_name = f"{target_id}.manifest.json.age"
                 signature_name = f"{target_id}.manifest.json.sig"
-                dump_path = staging_path / dump_name
-                manifest_cipher_path = staging_path / manifest_cipher_name
-                signature_path = staging_path / signature_name
                 with self.backend.snapshot() as evidence:
-                    dump_exit, dump_plaintext_size = self.backend.dump_encrypted(
-                        evidence, dump_path
-                    )
-                    if dump_exit != 0 or not dump_path.is_file() or dump_path.stat().st_size <= 0:
+                    guard.revalidate()
+                    dump_fd = _open_output_at(stage_fd, dump_name, capacity)
+                    try:
+                        dump_exit, dump_plaintext_size = self.backend.dump_encrypted(
+                            evidence, dump_fd, capacity
+                        )
+                        os.fsync(dump_fd)
+                        dump_metadata = os.fstat(dump_fd)
+                    finally:
+                        capacity.close_output(dump_fd)
+                    guard.revalidate()
+                    capacity.verify_progress()
+                    if dump_exit != 0 or dump_metadata.st_size <= 0:
                         raise BackupError("encrypted dump is incomplete")
-                    dump_size = dump_path.stat().st_size
-                    dump_digest = _file_sha256(dump_path)
+                    dump_size = dump_metadata.st_size
+                    dump_digest = _file_sha256_at(stage_fd, dump_name)
                     recipient = self.config.age_recipient_file.read_text(encoding="ascii").strip()
                     recipient_fingerprint = sha256_hex(recipient.encode("ascii"))
                     completed_at = datetime.now(UTC)
@@ -487,63 +945,66 @@ class BackupService:
                         self.public_key,
                         expected_key_id=self.config.expected_signer_key_id,
                     )
-                    self._write_file(signature_path, signature)
-                    manifest_exit = self.backend.encrypt_manifest(canonical, manifest_cipher_path)
+                    guard.revalidate()
+                    _write_file_at(stage_fd, signature_name, signature, capacity)
+                    manifest_fd = _open_output_at(stage_fd, manifest_cipher_name, capacity)
+                    try:
+                        manifest_exit = self.backend.encrypt_manifest(
+                            canonical, manifest_fd, capacity
+                        )
+                        os.fsync(manifest_fd)
+                        manifest_metadata = os.fstat(manifest_fd)
+                    finally:
+                        capacity.close_output(manifest_fd)
+                    capacity.verify_progress()
                     if (
                         manifest_exit != 0
-                        or not manifest_cipher_path.is_file()
-                        or manifest_cipher_path.stat().st_size <= 0
+                        or manifest_metadata.st_size <= 0
                     ):
                         raise BackupError("encrypted manifest is incomplete")
-                    manifest_cipher_digest = _file_sha256(manifest_cipher_path)
-                    if _file_sha256(dump_path) != dump_digest:
+                    manifest_cipher_digest = _file_sha256_at(stage_fd, manifest_cipher_name)
+                    if _file_sha256_at(stage_fd, dump_name) != dump_digest:
                         raise BackupError("encrypted dump changed before publication")
-                    self._write_checksum(
-                        staging_path / f"{dump_name}.sha256", dump_digest, dump_name
+                    _write_checksum_at(
+                        stage_fd,
+                        f"{dump_name}.sha256",
+                        dump_digest,
+                        dump_name,
+                        capacity,
                     )
-                    self._write_checksum(
-                        staging_path / f"{manifest_cipher_name}.sha256",
+                    _write_checksum_at(
+                        stage_fd,
+                        f"{manifest_cipher_name}.sha256",
                         manifest_cipher_digest,
                         manifest_cipher_name,
+                        capacity,
                     )
                     # The detached signature covers the canonical manifest with the dump hash.
                     # The outer ciphertext hash is stored in the set index and checksum file.
-                    self._write_file(
-                        staging_path / "set.json",
+                    _write_file_at(
+                        stage_fd,
+                        "set.json",
                         _canonical_set_index(
                             target_id, manifest_cipher_name, manifest_cipher_digest
                         ),
+                        capacity,
                     )
-                _fsync_directory(staging_path)
-                if final_path.exists() or final_path.is_symlink():
-                    raise BackupError("backup publication target appeared during staging")
-                os.rename(staging_path, final_path)
-                _fsync_directory(self.config.backup_root)
+                guard.revalidate()
+                capacity.verify_complete()
+                os.fsync(stage_fd)
+                guard.revalidate()
+                _rename_noreplace(root_fd, staging_name, root_fd, final_name)
+                published = True
+                os.fsync(root_fd)
+                guard.revalidate()
+                capacity.verify_complete()
                 return BackupResult(target_id, final_path, manifest)
-            except Exception:
-                shutil.rmtree(staging_path, ignore_errors=True)
+            except BaseException:
+                if not published:
+                    _remove_staging_at(root_fd, staging_name, stage_fd)
                 raise
-
-    @staticmethod
-    def _write_file(path: Path, data: bytes) -> None:
-        fd = os.open(
-            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
-        )
-        try:
-            with os.fdopen(fd, "wb", closefd=True) as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-        except Exception:
-            path.unlink(missing_ok=True)
-            raise
-
-    @classmethod
-    def _write_checksum(cls, path: Path, digest: str, filename: str) -> None:
-        if re.fullmatch(r"[0-9a-f]{64}", digest) is None or Path(filename).name != filename:
-            raise BackupError("checksum metadata is invalid")
-        cls._write_file(path, f"{digest}  {filename}\n".encode("ascii"))
-
+            finally:
+                os.close(stage_fd)
 
 def verify_ciphertext(path: Path, expected_digest: str) -> None:
     """Reject missing, empty, modified, or symlinked encrypted artifacts."""
@@ -760,12 +1221,18 @@ def verify_tmpfs_capacity(path: Path, *, required_bytes: int) -> None:
 
 
 @contextmanager
-def _exclusive_job_lock(root: Path) -> Iterator[None]:
-    lock_path = root / ".ent3-backup.lock"
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+def _exclusive_job_lock_fd(root_fd: int) -> Iterator[None]:
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(".ent3-backup.lock", flags, 0o600, dir_fd=root_fd)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise BackupError("backup job lock is not a regular file")
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            raise BackupError("backup job lock is not a protected regular file")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -776,6 +1243,239 @@ def _exclusive_job_lock(root: Path) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+def _entry_exists(directory_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def scan_aggregate_usage(root_fd: int) -> AggregateUsage:
+    """Count every regular file in completed sets, staging areas, and remnants."""
+    root_metadata = os.fstat(root_fd)
+    if not stat.S_ISDIR(root_metadata.st_mode):
+        raise BackupError("backup root descriptor is not a directory")
+    root_device = root_metadata.st_dev
+    root_mount_id = directory_fd_mount_id(root_fd)
+    total_bytes = 0
+    regular_files = 0
+
+    def visit(directory_fd: int) -> None:
+        nonlocal total_bytes, regular_files
+        for name in os.listdir(directory_fd):
+            metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if stat.S_ISDIR(metadata.st_mode):
+                child_fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=directory_fd,
+                )
+                try:
+                    child = os.fstat(child_fd)
+                    if (
+                        child.st_dev != root_device
+                        or directory_fd_mount_id(child_fd) != root_mount_id
+                    ):
+                        raise BackupError("backup tree contains a nested mount")
+                    visit(child_fd)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(metadata.st_mode):
+                if metadata.st_dev != root_device or metadata.st_nlink != 1:
+                    raise BackupError("backup tree contains a foreign or linked file")
+                total_bytes += metadata.st_size
+                regular_files += 1
+                if total_bytes > (1 << 63) - 1:
+                    raise BackupError("aggregate backup size is out of range")
+            else:
+                raise BackupError("backup tree contains an unsupported filesystem object")
+
+    try:
+        visit(root_fd)
+    except OSError as exc:
+        raise BackupError("aggregate backup storage could not be inspected safely") from exc
+    return AggregateUsage(bytes_used=total_bytes, regular_files=regular_files)
+
+
+def _open_output_at(directory_fd: int, name: str, capacity: CapacityGuard) -> int:
+    if Path(name).name != name or name in {".", ".."}:
+        raise BackupError("backup artifact name is invalid")
+    capacity.before_inode_creation()
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=directory_fd,
+    )
+    capacity.inode_created()
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_dev != os.fstat(directory_fd).st_dev
+            or directory_fd_mount_id(fd) != directory_fd_mount_id(directory_fd)
+        ):
+            raise BackupError("new backup artifact metadata is unsafe")
+        capacity.register_output(fd, directory_fd)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _write_file_at(
+    directory_fd: int, name: str, data: bytes, capacity: CapacityGuard
+) -> None:
+    fd = _open_output_at(directory_fd, name, capacity)
+    try:
+        capacity.write(fd, data)
+        os.fsync(fd)
+    finally:
+        capacity.close_output(fd)
+
+
+def _write_checksum_at(
+    directory_fd: int,
+    name: str,
+    digest: str,
+    filename: str,
+    capacity: CapacityGuard,
+) -> None:
+    if re.fullmatch(r"[0-9a-f]{64}", digest) is None or Path(filename).name != filename:
+        raise BackupError("checksum metadata is invalid")
+    _write_file_at(
+        directory_fd,
+        name,
+        f"{digest}  {filename}\n".encode("ascii"),
+        capacity,
+    )
+
+
+def _file_sha256_at(directory_fd: int, name: str) -> str:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_dev != os.fstat(directory_fd).st_dev
+            or directory_fd_mount_id(fd) != directory_fd_mount_id(directory_fd)
+        ):
+            raise BackupError("backup artifact changed to an unsafe file")
+        digest = hashlib.sha256()
+        offset = 0
+        while chunk := os.pread(fd, 1024 * 1024, offset):
+            digest.update(chunk)
+            offset += len(chunk)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _rename_noreplace(source_dir_fd: int, source: str, target_dir_fd: int, target: str) -> None:
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise BackupError("atomic no-replace directory publication is unavailable")
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        source_dir_fd,
+        os.fsencode(source),
+        target_dir_fd,
+        os.fsencode(target),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise BackupError("backup publication target appeared during staging")
+        raise OSError(error, os.strerror(error), target)
+
+
+def _remove_staging_at(root_fd: int, name: str, stage_fd: int) -> None:
+    """Remove only entries reachable through the pinned staging descriptor."""
+    try:
+        _remove_children_fd(stage_fd)
+        stage_stat = os.fstat(stage_fd)
+        if (
+            stage_stat.st_dev != os.fstat(root_fd).st_dev
+            or directory_fd_mount_id(stage_fd) != directory_fd_mount_id(root_fd)
+        ):
+            raise BackupError("staging directory is no longer on the pinned backup mount")
+        entry_stat = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if (stage_stat.st_dev, stage_stat.st_ino) != (entry_stat.st_dev, entry_stat.st_ino):
+            raise BackupError("staging name was replaced; cleanup stopped safely")
+        os.rmdir(name, dir_fd=root_fd)
+        os.fsync(root_fd)
+    except FileNotFoundError:
+        return
+
+
+def _remove_unpinned_stage_if_owned(root_fd: int, name: str) -> None:
+    """Best-effort cleanup after mkdir/open failure, only if the entry is our safe directory."""
+    try:
+        metadata = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o700
+        ):
+            return
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=root_fd,
+        )
+        try:
+            _remove_staging_at(root_fd, name, fd)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return
+
+
+def _remove_children_fd(directory_fd: int) -> None:
+    parent_metadata = os.fstat(directory_fd)
+    parent_mount_id = directory_fd_mount_id(directory_fd)
+    for name in os.listdir(directory_fd):
+        metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if stat.S_ISDIR(metadata.st_mode):
+            child_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=directory_fd,
+            )
+            try:
+                child_metadata = os.fstat(child_fd)
+                if (
+                    child_metadata.st_dev != parent_metadata.st_dev
+                    or directory_fd_mount_id(child_fd) != parent_mount_id
+                ):
+                    raise BackupError("nested mount encountered during staging cleanup")
+                _remove_children_fd(child_fd)
+                child_stat = os.fstat(child_fd)
+                current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if (child_stat.st_dev, child_stat.st_ino) != (current.st_dev, current.st_ino):
+                    raise BackupError("staging child changed during cleanup")
+                os.rmdir(name, dir_fd=directory_fd)
+            finally:
+                os.close(child_fd)
+        else:
+            if metadata.st_dev != parent_metadata.st_dev:
+                raise BackupError("foreign filesystem entry encountered during cleanup")
+            os.unlink(name, dir_fd=directory_fd)
 
 
 def _measure_relations(connection: psycopg.Connection[object]) -> dict[str, RowMeasurement]:
@@ -858,14 +1558,6 @@ def _canonical_set_index(backup_id: UUID, manifest_name: str, manifest_hash: str
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
-def _fsync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _mount_for_path(path: Path) -> tuple[Path, str]:
     """Resolve the longest mount point containing path from Linux mountinfo."""
     mountinfo = Path("/proc/self/mountinfo")
@@ -903,6 +1595,7 @@ def load_backup_config(path: Path) -> BackupConfig:
                 raise BackupError("systemd did not provide the requested PGPASSFILE credential")
         target["password_file"] = Path(password_path)
         for field in (
+            "backup_mountpoint",
             "backup_root",
             "age_recipient_file",
             "signer_socket",
@@ -927,26 +1620,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     try:
         config = load_backup_config(arguments.config)
-        public_key = load_pinned_public_key(
-            config.manifest_public_key_file, config.expected_signer_key_id
+        config.validate_operational()
+        verify_backup_volume_identity(config)
+        raise BackupError(
+            "operational backup is disabled until MNT-I04 is accepted"
         )
-        result = BackupService(
-            config=config,
-            backend=PostgresAgeBackend(config),
-            signer=ManifestSignerClient(config.signer_socket),
-            public_key=public_key,
-        ).create(backup_id=arguments.backup_id)
-        print(
-            json.dumps(
-                {
-                    "backup_id": str(result.backup_id),
-                    "outcome": "published",
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-        )
-        return 0
     except Exception:
         print("ent3-backup: backup failed closed", file=sys.stderr)
         return 1

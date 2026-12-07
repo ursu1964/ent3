@@ -49,10 +49,9 @@ unavailable, stale, or cannot prove freshness, the operation fails closed.
 | `/var/lib/ent3/recovery/` | `ent3-recovery:ent3-recovery` | `0700` | Signed state and nonauthoritative cache; not the generation anchor |
 | `/var/lib/ent3/recovery/state.json` | `ent3-recovery:ent3-recovery` | `0600` | Current signed state document |
 | `/var/log/ent3/recovery/` | `root:ent3-recovery` | `0750` | Local operational log; authoritative audit is in PostgreSQL and generation ledger |
-| `/run/ent3-recovery/` | `ent3-recovery:ent3-recovery-client-socket` | `0710` | Unix socket directory; authorized client group can traverse without listing |
-| `/run/ent3-recovery/authority.sock` | `ent3-recovery:ent3-recovery-client-socket` | `0660` | Authenticated local request socket; no state mutation API for app |
+| `/run/ent3-recovery/` | `ent3-recovery:ent3-recovery-client` | `0710` | Unix socket directory; authorized client group can traverse without listing |
+| `/run/ent3-recovery/authority.sock` | `ent3-recovery:ent3-recovery-client` | `0660` | Authenticated local request socket; peer UID and owner signature still gate transitions |
 | `/etc/ent3/recovery-anchor/` | `root:ent3-anchor` | `0750` | Anchor service configuration |
-| `/etc/ent3/recovery-anchor/service.env` | `root:ent3-anchor` | `0640` | Numeric peer UID and socket GID only; no credentials |
 | `/var/lib/ent3/recovery-anchor/ledger/` | `ent3-anchor:ent3-anchor` | `0700` | Append-only immutable generation records, outside PostgreSQL volume/backups |
 | `/var/lib/ent3/recovery-anchor/ledger/00000000000000000001.json` | `ent3-anchor:ent3-anchor` | `0600` | Example canonical hash-chained generation record; file is never overwritten |
 | `/run/ent3-anchor/` | `ent3-anchor:ent3-anchor-socket` | `0710` | Socket directory; authorized recovery-service group may traverse, not list |
@@ -102,72 +101,43 @@ socket.
 
 ### Owner-executed host commands (not executed)
 
-These commands assume Debian/Ubuntu, `systemd`, and owner approval of the identity/path names. They do
-not enable linger or rootful Docker. `openssl` is assumed available; package installation, if absent,
-is an explicit owner action. Key generation is shown only as a command template and must not run until
-the signing-key custody decision is approved.
-
-```sh
-getent group ent3-recovery >/dev/null || sudo groupadd --system ent3-recovery
-getent group ent3-anchor >/dev/null || sudo groupadd --system ent3-anchor
-getent group ent3-anchor-socket >/dev/null || sudo groupadd --system ent3-anchor-socket
-getent group ent3-recovery-client-socket >/dev/null \
-  || sudo groupadd --system ent3-recovery-client-socket
-if ! getent passwd ent3-recovery >/dev/null; then
-  sudo useradd --system --gid ent3-recovery --home-dir /var/lib/ent3/recovery \
-    --create-home --shell /usr/sbin/nologin ent3-recovery
-else
-  test "$(id -gn ent3-recovery)" = ent3-recovery
-  test "$(getent passwd ent3-recovery | cut -d: -f6)" = /var/lib/ent3/recovery
-  test "$(getent passwd ent3-recovery | cut -d: -f7)" = /usr/sbin/nologin
-fi
-if ! getent passwd ent3-anchor >/dev/null; then
-  sudo useradd --system --gid ent3-anchor --home-dir /var/lib/ent3/recovery-anchor \
-    --create-home --shell /usr/sbin/nologin ent3-anchor
-else
-  test "$(id -gn ent3-anchor)" = ent3-anchor
-  test "$(getent passwd ent3-anchor | cut -d: -f6)" = /var/lib/ent3/recovery-anchor
-  test "$(getent passwd ent3-anchor | cut -d: -f7)" = /usr/sbin/nologin
-fi
-sudo install -d -o root -g ent3-recovery -m 0750 /etc/ent3/recovery
-sudo install -d -o root -g ent3-anchor -m 0750 /etc/ent3/recovery-anchor
-sudo install -d -o ent3-recovery -g ent3-recovery -m 0700 /var/lib/ent3/recovery
-sudo install -d -o ent3-anchor -g ent3-anchor -m 0700 /var/lib/ent3/recovery-anchor
-sudo install -d -o ent3-anchor -g ent3-anchor -m 0700 \
-  /var/lib/ent3/recovery-anchor/ledger
-sudo find /var/lib/ent3/recovery-anchor/ledger -maxdepth 1 -type f -printf '%f %u:%g %m\n'
-sudo install -d -o root -g ent3-recovery -m 0750 /var/log/ent3/recovery
-sudo install -d -o ent3-anchor -g ent3-anchor-socket -m 0710 /run/ent3-anchor
-sudo sh -c 'set -eu; file=/etc/ent3/recovery-anchor/service.env; \
-  test ! -e "$file"; tmp=$(mktemp /etc/ent3/recovery-anchor/.service-env.XXXXXX); \
-  trap "rm -f -- \"$tmp\"" EXIT; \
-  printf "ENT3_RECOVERY_UID=%s\\nENT3_ANCHOR_SOCKET_GID=%s\\n" \
-    "$(id -u ent3-recovery)" "$(getent group ent3-anchor-socket | cut -d: -f3)" > "$tmp"; \
-  chown root:ent3-anchor "$tmp"; chmod 0640 "$tmp"; ln -- "$tmp" "$file"'
-```
+Identity and socket-group creation is centralized in the OP-02A canonical matrix and command block
+at the end of this package. Use that block for all R1 identities; it supersedes earlier account and
+group variants. OP-03 provisions the protected directories, after identity creation and verification.
+Key import remains a separate owner-controlled ceremony; no key-generation command is part of OP-02A.
 
 The app-facing socket is not provisioned by these commands. The current service remains closed to the
 app until the application identity is separately installed and reviewed.
+
+For runtime socket directories, do not set `RuntimeDirectoryGroup` (unsupported by the host's
+systemd 255.4). `RuntimeDirectoryMode=0750` creates the directory under the unit's primary group.
+The anchor and recovery socket implementations change their own parent directory to the configured
+socket GID and mode 0710 before binding. The signer uses checked `ExecStartPre` chgrp/chmod commands
+before socket creation; the daemon sets socket group/mode before listen, so no client permission
+window follows listener startup.
+Root-controlled tmpfiles.d rules are not used alongside `RuntimeDirectory=` because systemd owns the
+runtime directory lifecycle and may reset tmpfiles metadata. The runtime-directory lifecycle and
+socket startup/cleanup implementation must be preserved.
 
 After key custody and service software are approved, the owner imports the recovery Ed25519 key
 created by an owner-controlled protected key ceremony. Do not generate the permanent key on the
 recovery host. Set modes as follows:
 
 ```sh
-sudo sh -c 'set -eu; key=/etc/ent3/recovery/ed25519-private.pem; \
+sudo sh -c 'set -eu; key=/etc/ent3/recovery/recovery-ed25519-private.pem; \
   test ! -e "$key"; tmp=$(mktemp /etc/ent3/recovery/.ed25519-private.XXXXXX); \
   trap "rm -f -- \"$tmp\"" EXIT; umask 077; \
   openssl genpkey -algorithm ED25519 -out "$tmp"; chmod 0400 "$tmp"; \
   chown ent3-recovery:ent3-recovery "$tmp"; ln -- "$tmp" "$key"'
-sudo sh -c 'set -eu; key=/etc/ent3/recovery/ed25519-public.pem; \
+sudo sh -c 'set -eu; key=/etc/ent3/recovery/recovery-ed25519-public.pem; \
   test ! -e "$key"; tmp=$(mktemp /etc/ent3/recovery/.ed25519-public.XXXXXX); \
   trap "rm -f -- \"$tmp\"" EXIT; \
-  openssl pkey -in /etc/ent3/recovery/ed25519-private.pem -pubout -out "$tmp"; \
+  openssl pkey -in /etc/ent3/recovery/recovery-ed25519-private.pem -pubout -out "$tmp"; \
   chmod 0440 "$tmp"; chown root:ent3-recovery "$tmp"; ln -- "$tmp" "$key"'
-sudo chown ent3-recovery:ent3-recovery /etc/ent3/recovery/ed25519-private.pem
-sudo chmod 0400 /etc/ent3/recovery/ed25519-private.pem
-sudo chown root:ent3-recovery /etc/ent3/recovery/ed25519-public.pem
-sudo chmod 0440 /etc/ent3/recovery/ed25519-public.pem
+sudo chown ent3-recovery:ent3-recovery /etc/ent3/recovery/recovery-ed25519-private.pem
+sudo chmod 0400 /etc/ent3/recovery/recovery-ed25519-private.pem
+sudo chown root:ent3-recovery /etc/ent3/recovery/recovery-ed25519-public.pem
+sudo chmod 0440 /etc/ent3/recovery/recovery-ed25519-public.pem
 ```
 
 The private key must never be readable by `ent3-app`, placed in PostgreSQL, included in backups,
@@ -179,7 +149,8 @@ Proposed `/etc/systemd/system/ent3-recovery.service`:
 ```ini
 [Unit]
 Description=ENT3 trusted recovery authority
-After=network-online.target
+After=ent3-generation-anchor.service network-online.target
+Requires=ent3-generation-anchor.service
 Wants=network-online.target
 
 [Service]
@@ -202,10 +173,9 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/ent3/recovery /var/log/ent3/recovery /run/ent3-recovery
+ReadWritePaths=/var/lib/ent3/recovery /run/ent3-recovery
 RuntimeDirectory=ent3-recovery
-RuntimeDirectoryGroup=ent3-recovery-client
-RuntimeDirectoryMode=0710
+RuntimeDirectoryMode=0750
 CapabilityBoundingSet=
 AmbientCapabilities=
 
@@ -233,12 +203,7 @@ Type=simple
 User=ent3-anchor
 Group=ent3-anchor
 SupplementaryGroups=ent3-anchor-socket
-EnvironmentFile=/etc/ent3/recovery-anchor/service.env
-ExecStart=/usr/local/bin/ent3-generation-anchor --ledger-directory /var/lib/ent3/recovery-anchor/ledger --socket /run/ent3-anchor/anchor.sock --authority-id dev-recovery --allowed-uid=${ENT3_RECOVERY_UID} --socket-gid=${ENT3_ANCHOR_SOCKET_GID}
-ExecStartPost=/usr/bin/chgrp ent3-anchor-socket /run/ent3-anchor
-ExecStartPost=/usr/bin/chmod 0710 /run/ent3-anchor
-ExecStartPost=/usr/bin/chgrp ent3-anchor-socket /run/ent3-anchor/anchor.sock
-ExecStartPost=/usr/bin/chmod 0660 /run/ent3-anchor/anchor.sock
+ExecStart=/opt/ent3/venv/bin/ent3-generation-anchor --ledger-directory /var/lib/ent3/recovery-anchor/ledger --socket /run/ent3-anchor/anchor.sock --authority-id @OWNER_APPROVED_AUTHORITY_ID@ --allowed-uid=994 --socket-gid=978
 Restart=on-failure
 RestartSec=2s
 UMask=0077
@@ -260,6 +225,10 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ```
 
+The authority ID placeholder must be replaced with one owner-approved value shared by recovery
+configuration. The anchor implementation sets the runtime parent and socket group/modes before
+binding; no environment file or `ExecStartPost` permission changes are required.
+
 Only the anchor daemon has write access to the ledger. The API validates peer UID, serializes
 compare-and-advance calls, durably commits before returning, and exposes no delete, truncate, edit, or
 replace operation. The anchor daemon receives no recovery DB credential, recovery private signing
@@ -271,7 +240,7 @@ Owner-run install/start/verification commands for both units:
 sudo systemd-analyze verify /etc/systemd/system/ent3-generation-anchor.service
 sudo systemd-analyze verify /etc/systemd/system/ent3-recovery.service
 sudo stat -c '%U:%G %a %n' /var/lib/ent3/recovery-anchor \
-  /var/lib/ent3/recovery-anchor/ledger /etc/ent3/recovery/ed25519-public.pem \
+  /var/lib/ent3/recovery-anchor/ledger /etc/ent3/recovery/recovery-ed25519-public.pem \
   /var/lib/ent3/recovery /var/log/ent3/recovery
 sudo stat -c '%U:%G %a %n' /run/ent3-anchor /run/ent3-anchor/anchor.sock \
   /run/ent3-recovery /run/ent3-recovery/authority.sock
@@ -280,7 +249,7 @@ sudo systemctl show ent3-generation-anchor.service ent3-recovery.service \
 sudo systemd-run --wait --collect --pipe --uid=ent3-recovery --gid=ent3-recovery \
   --supplementary-groups=ent3-anchor-socket /usr/bin/test -x /run/ent3-anchor
 sudo systemd-run --wait --collect --pipe --uid=ent3-recovery --gid=ent3-recovery \
-  --supplementary-groups=ent3-recovery-client-socket /usr/bin/test -x /run/ent3-recovery
+  --supplementary-groups=ent3-recovery-client /usr/bin/test -x /run/ent3-recovery
 sudo stat -c '%U:%G %a %n' /run/ent3-backup-authority \
   /run/ent3-backup-authority/manifest.sock
 sudo systemctl show ent3-backup.service ent3-backup-authority.service \
@@ -311,9 +280,11 @@ Verification commands after provisioning (owner-executed):
 
 ```sh
 sudo systemd-analyze verify /etc/systemd/system/ent3-recovery.service
-sudo stat -c '%U:%G %a %n' /etc/ent3/recovery /etc/ent3/recovery/ed25519-private.pem \
-  /etc/ent3/recovery/ed25519-public.pem /var/lib/ent3/recovery /var/log/ent3/recovery
-sudo -u ent3-app test ! -r /etc/ent3/recovery/ed25519-private.pem
+sudo stat -c '%U:%G %a %n' /etc/ent3/recovery \
+  /etc/ent3/recovery/recovery-ed25519-private.pem \
+  /etc/ent3/recovery/recovery-ed25519-public.pem \
+  /var/lib/ent3/recovery /var/log/ent3/recovery
+sudo -u ent3-app test ! -r /etc/ent3/recovery/recovery-ed25519-private.pem
 sudo -u ent3-app test ! -w /var/lib/ent3/recovery
 sudo systemctl daemon-reload
 sudo systemctl start ent3-recovery.service
@@ -599,21 +570,37 @@ The software and synthetic tests implement these controls; no permanent identiti
 age identity, actual backup, or restore was provisioned or exercised. Database-wide role verification
 against the eventual dedicated backup login remains a provisioning acceptance gate.
 Read-only host utility inspection on 2026-12-05 found `age`, `pg_dump`, and `pg_restore` unavailable;
-the available `psql` reports PostgreSQL 16.15. The production preflight therefore cannot pass on this
-host until an owner separately supplies PostgreSQL 18 client utilities and `age`.
+the available `psql` reported PostgreSQL 16.15. A newer OP-03A-R1 inspection on 2026-12-06 found all
+four required executable paths present, including the PostgreSQL 18 client paths and `/usr/bin/age`.
+Path presence does not verify installed versions, provenance, or the backup runtime preflight.
 
 ### Exact proposed paths, tools, roles and keys
 
-The owner-selected destination is `/srv/ent3-backups/postgres`, outside the rootless Docker named volume
-`ent3_ent3_pgdata`. The path, filesystem, capacity and ownership still require owner verification.
-Proposed owner is `ent3-backup:ent3-backup`, directories `0700`, and encrypted artifacts/metadata `0600`.
+The owner-selected development destination is `/srv/ent3-backups/postgres`. OP-03A-R1 verified it is
+outside both the PostgreSQL volume path `/home/user/.local/share/docker/volumes/ent3_ent3_pgdata/_data`
+and the Git root `/home/user/projects/ent3`; all resolve on the same `/dev/nvme1n1p2` ext4 filesystem
+mounted at `/`. This is conditionally accepted for the initial development encrypted backup and
+isolated restoration drill only, subject to owner acceptance of the same-disk failure domain, a
+pre-operation capacity check, and directory owner/mode verification. The verified available space was
+2,768,460,345,344 bytes at inspection; the value changes over time. The root filesystem is persistent
+across reboot, but no disk-encryption layer was visible in the read-only block-device inventory.
+The owner must verify the installed age-encryption workflow protects every published backup artifact
+at rest. This same-host copy does not protect against disk, host, or site loss. A future backup policy
+must add an independent storage failure domain.
+
+Proposed destination owner is `ent3-backup:ent3-backup`, root directory mode `0700`, per-set directory
+mode `0700`, and encrypted artifacts/metadata mode `0600`.
 Retention is 14 days, subject to an owner-controlled hold. The backup helper streams `pg_dump` directly
 to `age`; it stages the ciphertext, signed/encrypted manifest, detached signature and checksums in one
 private directory, fsyncs the complete set, then atomically renames that directory into its published
 name. It never writes dump plaintext to disk.
 
 The helper verifies PostgreSQL 18 client utilities (`pg_dump`, `pg_restore`, `psql`) and `age` before
-starting. Python's `hashlib` provides SHA-256, Python `fcntl.flock` provides job exclusion, and the
+starting. At each run, the owner records destination free bytes and inode availability, compares
+free capacity with expected database growth and retained encrypted-set sizes, and confirms the
+configured reserve. After publication, record each set's byte size and update the growth trend. Stop
+before backup if free space/inodes fall below the owner-approved reserve; set a specific reserve
+before the first run. Python's `hashlib` provides SHA-256, Python `fcntl.flock` provides job exclusion, and the
 project's pinned `cryptography` dependency provides Ed25519 key loading and verification. `age-keygen`
 is used only on the owner's offline key-ceremony machine. `sha256sum`, `flock`, OpenSSL, and
 `age-inspect` are not backup-runtime dependencies. Do not install tools as part of this package; record
@@ -645,24 +632,17 @@ them has expired or been re-encrypted and independently verified.
 
 ### Owner-executed setup templates (not executed)
 
-Install the destination only after confirming the selected mount and capacity:
+Use the OP-02A identity matrix and creation commands for both backup identities and the
+`ent3-backup-authority-socket` group. OP-03 provisions these paths separately after identity
+verification. The backup root must be private because `BackupConfig.validate_runtime()` rejects
+group/other access; the backup config directory is readable by the `ent3-backup` primary group.
+`ent3-backup-client` is not required: the primary group supplies the needed config-directory access,
+and the backup root is private to the service account.
 
-```sh
-getent group ent3-backup >/dev/null || sudo groupadd --system ent3-backup
-getent group ent3-backup-authority-socket >/dev/null \
-  || sudo groupadd --system ent3-backup-authority-socket
-if ! getent passwd ent3-backup >/dev/null; then
-  sudo useradd --system --gid ent3-backup --home-dir /var/lib/ent3-backup \
-    --create-home --shell /usr/sbin/nologin ent3-backup
-else
-  test "$(id -gn ent3-backup)" = ent3-backup
-  test "$(getent passwd ent3-backup | cut -d: -f6)" = /var/lib/ent3-backup
-  test "$(getent passwd ent3-backup | cut -d: -f7)" = /usr/sbin/nologin
-fi
-sudo install -d -o ent3-backup -g ent3-backup -m 0700 /srv/ent3-backups/postgres
-sudo install -d -o root -g ent3-backup -m 0750 /etc/ent3/backup
-sudo install -d -o ent3-backup -g ent3-backup -m 0700 /var/lib/ent3-backup/tmp
-```
+Use the complete non-destructive directory preflight and creation block in
+`20_OP_03A_PROTECTED_FILESYSTEM_AND_SERVICE_PREPARATION.md`, section 7. It creates the backup root
+with the approved `ent3-backup:ent3-backup` mode `0700`; do not create `/var/lib/ent3/backup/tmp`, as
+the committed helper stages on the destination filesystem itself.
 
 Before creating those paths, the owner verifies the selected filesystem and effective permissions:
 
@@ -695,25 +675,15 @@ The private identity remains offline and owner-controlled. Verify the encrypted 
 unmount it after the owner ceremony. The removable-device identity/label and encryption unlock
 procedure are owner-controlled; these commands do not format or unlock a device.
 
-Generate a different Ed25519 key for the dedicated backup authority only after separate provisioning
-approval. The parent directory stays root-controlled; only the signer identity can read the key:
+The dedicated `ent3-backup-authority` identity and socket group are created by the OP-02A commands.
+After OP-03 creates and verifies the paths, generate a different Ed25519 key only after separate
+provisioning approval. The parent directory stays root-controlled; only the signer identity can read
+the key:
 
 ```sh
-getent group ent3-backup-authority >/dev/null || sudo groupadd --system ent3-backup-authority
-getent group ent3-backup-authority-socket >/dev/null \
-  || sudo groupadd --system ent3-backup-authority-socket
-if ! getent passwd ent3-backup-authority >/dev/null; then
-  sudo useradd --system --gid ent3-backup-authority \
-    --home-dir /var/lib/ent3-backup-authority --create-home \
-    --shell /usr/sbin/nologin ent3-backup-authority
-else
-  test "$(id -gn ent3-backup-authority)" = ent3-backup-authority
-  test "$(getent passwd ent3-backup-authority | cut -d: -f6)" = /var/lib/ent3-backup-authority
-  test "$(getent passwd ent3-backup-authority | cut -d: -f7)" = /usr/sbin/nologin
-fi
 sudo install -d -o root -g ent3-backup-authority -m 0750 /etc/ent3/backup-authority
 sudo install -d -o ent3-backup-authority -g ent3-backup-authority -m 0700 \
-  /var/lib/ent3-backup-authority
+  /var/lib/ent3/backup-authority
 sudo install -d -o ent3-backup-authority -g ent3-backup-authority-socket -m 0710 \
   /run/ent3-backup-authority
 sudo sh -c 'set -eu; key=/etc/ent3/backup-authority/manifest-ed25519-private.pem; \
@@ -721,16 +691,16 @@ sudo sh -c 'set -eu; key=/etc/ent3/backup-authority/manifest-ed25519-private.pem
   trap "rm -f -- \"$tmp\"" EXIT; umask 077; \
   openssl genpkey -algorithm ED25519 -out "$tmp"; chmod 0400 "$tmp"; \
   chown ent3-backup-authority:ent3-backup-authority "$tmp"; ln -- "$tmp" "$key"'
-sudo sh -c 'set -eu; key=/etc/ent3/backup-authority/manifest-ed25519-public.pem; \
-  test ! -e "$key"; tmp=$(mktemp /etc/ent3/backup-authority/.manifest-public.XXXXXX); \
+sudo sh -c 'set -eu; key=/etc/ent3/backup/manifest-ed25519-public.pem; \
+  test ! -e "$key"; tmp=$(mktemp /etc/ent3/backup/.manifest-public.XXXXXX); \
   trap "rm -f -- \"$tmp\"" EXIT; \
   openssl pkey -in /etc/ent3/backup-authority/manifest-ed25519-private.pem -pubout -out "$tmp"; \
   chmod 0440 "$tmp"; chown root:ent3-backup "$tmp"; ln -- "$tmp" "$key"'
 sudo chown ent3-backup-authority:ent3-backup-authority \
   /etc/ent3/backup-authority/manifest-ed25519-private.pem
 sudo chmod 0400 /etc/ent3/backup-authority/manifest-ed25519-private.pem
-sudo chown root:ent3-backup /etc/ent3/backup-authority/manifest-ed25519-public.pem
-sudo chmod 0440 /etc/ent3/backup-authority/manifest-ed25519-public.pem
+sudo chown root:ent3-backup /etc/ent3/backup/manifest-ed25519-public.pem
+sudo chmod 0440 /etc/ent3/backup/manifest-ed25519-public.pem
 ```
 
 The signer service accepts requests only from the `ent3-backup` UID over its local socket, signs a
@@ -752,11 +722,9 @@ Type=simple
 User=ent3-backup-authority
 Group=ent3-backup-authority
 SupplementaryGroups=ent3-backup-authority-socket
-ExecStart=/usr/local/libexec/ent3-backup-authority serve --config /etc/ent3/backup-authority/service.toml
-ExecStartPost=/usr/bin/chgrp ent3-backup-authority-socket /run/ent3-backup-authority
-ExecStartPost=/usr/bin/chmod 0710 /run/ent3-backup-authority
-ExecStartPost=/usr/bin/chgrp ent3-backup-authority-socket /run/ent3-backup-authority/manifest.sock
-ExecStartPost=/usr/bin/chmod 0660 /run/ent3-backup-authority/manifest.sock
+ExecStart=/opt/ent3/venv/bin/ent3-backup-authority serve --config /etc/ent3/backup-authority/service.toml
+ExecStartPre=/usr/bin/chgrp ent3-backup-authority-socket /run/ent3-backup-authority
+ExecStartPre=/usr/bin/chmod 0710 /run/ent3-backup-authority
 Restart=on-failure
 RestartSec=2s
 UMask=0077
@@ -771,7 +739,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/var/lib/ent3-backup-authority /run/ent3-backup-authority
+ReadWritePaths=/run/ent3-backup-authority
 RuntimeDirectory=ent3-backup-authority
 RuntimeDirectoryMode=0750
 CapabilityBoundingSet=
@@ -779,9 +747,13 @@ AmbientCapabilities=
 ```
 
 The service creates `/run/ent3-backup-authority/manifest.sock` as
-`ent3-backup-authority:ent3-backup` mode `0660`, authenticates the peer UID, and accepts only bounded
-canonical JSON manifests. Install/start/verification/stop commands are the R1 systemd sequence
-substituting `ent3-backup-authority.service`; keep it disabled until the signer implementation and
+`ent3-backup-authority:ent3-backup-authority-socket` mode `0660` before calling `listen()`, authenticates
+the peer UID, and accepts only bounded canonical JSON manifests. The two `ExecStartPre` commands set
+the RuntimeDirectory group/mode to socket GID 976/0710 before the service starts; they run as the
+directory-owning signer identity with GID 976 supplementary membership. Failure prevents daemon
+startup. Do not use `ExecStartPost` to change socket access after the listener has started. Install,
+start, verification, and stop commands are the R1 systemd sequence substituting
+`ent3-backup-authority.service`; keep it disabled until the signer implementation and
 negative tests exist.
 
 DB role is provisioned through reviewed migrations or owner DB administration, then password is set
@@ -913,7 +885,7 @@ The eventual oneshot unit may invoke exactly:
 User=ent3-backup
 Group=ent3-backup
 SupplementaryGroups=ent3-backup-authority-socket
-ExecStart=/usr/local/bin/ent3-backup create --config /etc/ent3/backup/backup.toml
+ExecStart=/opt/ent3/venv/bin/ent3-backup create --config /etc/ent3/backup/backup.toml
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -1162,26 +1134,32 @@ environment installed under `/opt/ent3` so systemd `ProtectHome=yes` does not hi
    `age`, Python 3.12/venv support, and systemd tooling using the approved OS package manager. Confirm
    `pg_dump`, `pg_restore`, `psql`, and `age` versions and executable paths. This proposal does not
    authorize package installation in this work.
-2. **Dedicated identities and socket groups:** create distinct non-login `ent3-anchor`,
-   `ent3-recovery`, and `ent3-backup` service users and separate anchor, recovery-client,
-   backup-client, and owner-admin socket groups. Add only the intended owner operator to the admin
-   group. Record numeric IDs and use those IDs in strict configs and anchor command arguments.
-3. **Protected paths:** install `/etc/ent3/{anchor,recovery,backup}` root-owned and non-writable by
-   services; create service-owned mode-`0700` anchor ledger, recovery state/replay directories, and
-   backup staging; create dedicated runtime socket directories. Verify mount, free space and modes.
+2. **Dedicated identities and socket groups:** create the four non-login service identities
+   `ent3-anchor`, `ent3-recovery`, `ent3-backup`, and `ent3-backup-authority` using the canonical
+   OP-02A command block below. Create only `ent3-anchor-socket`, `ent3-recovery-client`, and
+   `ent3-backup-authority-socket`. The existing owner account `user` (UID 1000) may be added to
+   `ent3-recovery-client` only after separate owner approval. Do not create a separate owner-admin
+   group. Record allocated numeric IDs and use them in strict configs and peer-credential checks.
+3. **Protected paths:** install `/etc/ent3/{anchor,recovery,backup,backup-authority}` root-owned and
+   non-writable by services; create service-owned mode-`0700` anchor ledger, recovery state/replay,
+   and backup-authority state; create the private backup destination where the helper stages and
+   publishes same-filesystem encrypted sets; create dedicated runtime socket directories. Use the
+   complete conflict-checked OP-03A-R1 directory command block.
+   Verify mount, free space and modes.
 4. **Key ceremonies:** on owner-controlled hosts, create and fingerprint the anchor/recovery/owner
    Ed25519 keys; pin only public keys in daemon config. Keep recovery private key readable only by
    `ent3-recovery`. Keep owner private key with the separate operator. Keep age decryption identity
    offline. The backup signer receives neither the recovery credential nor age identity. Initialize
    the anchor ledger only if its directory is confirmed empty; the CLI refuses a non-empty ledger.
-5. **Application and units:** install the reviewed locked application artifact under `/opt/ent3`;
+5. **Application and units:** install the reviewed hash-locked application artifact under
+   `/opt/ent3/venv` using the OP-03A-R1 release procedure;
    verify all five console scripts with `--help`. Install owner-reviewed systemd units with dedicated
    users/groups, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
    `UMask=0077`, and narrow writable paths. Use actual commands:
    `/opt/ent3/venv/bin/ent3-generation-anchor --ledger-directory ... --socket ... --authority-id ...
    --allowed-uid <recovery-uid> --socket-gid <anchor-socket-gid>`;
    `/opt/ent3/venv/bin/ent3-recovery-authority serve --config /etc/ent3/recovery/service.toml`;
-   `/opt/ent3/venv/bin/ent3-backup-authority serve --config /etc/ent3/backup/signer.toml`.
+   `/opt/ent3/venv/bin/ent3-backup-authority serve --config /etc/ent3/backup-authority/service.toml`.
    The owner command is `/opt/ent3/venv/bin/ent3-recovery-admin --config
    /etc/ent3/recovery/admin.toml ...` and is not installed as a service. The backup helper is invoked
    manually as `ent3-backup create --config /etc/ent3/backup/backup.toml` only after a separately
@@ -1211,102 +1189,345 @@ environment installed under `/opt/ent3` so systemd `ProtectHome=yes` does not hi
 These commands are planning text only. No package, identity, key, credential, service, schedule,
 production role, backup, or restore was provisioned during Part 4B.
 
-### Owner provisioning commands (proposal only; not executed)
+### OP-02A canonical OS identity and socket boundaries (2026-12-06)
 
-Run only in a separately authorized owner window after checking UID/GID availability, target paths,
-filesystem and removable-device identity, migration review, and package provenance. The migration
-creates `ent3_recovery_ops` and exact function ACLs. The owner creates only the login role and enters
-its password interactively; the application never receives that credential.
+This is the single active OS identity and socket provisioning authority for R1, R2 and B1. It
+supersedes earlier identity/group variants in this package. The retired
+ent3-recovery-client-socket name is retained here only as historical traceability; it must not be
+provisioned. The owner-admin socket-group proposal is withdrawn: the existing owner account uses
+recovery-client for filesystem
+transport, while the daemon enforces authorization using the peer UID and signed evidence.
 
-```sh
-sudo groupadd --system ent3-recovery-client
-sudo groupadd --system ent3-anchor-socket
-sudo groupadd --system ent3-backup-client
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group ent3-anchor
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group --groups ent3-recovery-client ent3-recovery
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group --groups ent3-backup-client ent3-backup
-sudo install -d -o root -g ent3-recovery-client -m 0750 /etc/ent3/recovery
-sudo install -d -o ent3-recovery -g ent3-recovery-client -m 0710 /run/ent3-recovery
-sudo install -d -o ent3-anchor -g ent3-anchor-socket -m 0710 /run/ent3-anchor
-sudo install -d -o ent3-anchor -g ent3-anchor -m 0700 /var/lib/ent3/recovery-anchor/ledger
-sudo install -d -o root -g ent3-backup-client -m 0750 /etc/ent3/backup
-sudo install -d -o ent3-backup -g ent3-backup -m 0700 /var/lib/ent3/backup
-sudo install -d -o root -g ent3-backup-client -m 0750 /srv/ent3-backups/postgres
-sudo install -d -o root -g root -m 0700 /mnt/ent3-keyvault
-```
+#### OP02-D01 through OP02-D06 disposition
 
-```sql
-CREATE ROLE ent3_recovery_service LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
-  NOINHERIT NOREPLICATION NOBYPASSRLS;
-\password ent3_recovery_service
--- After separately selecting and verifying the owner-approved target database:
-\set recovery_db 'owner_approved_database'
-SELECT format('GRANT CONNECT ON DATABASE %I TO ent3_recovery_service', :'recovery_db') \gexec
-```
+The repository did not previously define these OP-02D identifiers. They map here to this request's
+six decision areas.
 
-Store the database password through an owner-controlled secret mechanism in
-`/etc/ent3/recovery/db-password`, owned by `ent3-recovery` mode `0400`, as required by the daemon's
-credential-file checks.
-Do not grant role membership, database creation, raw table privileges, or `SET ROLE`. Verify effective
-CONNECT across every cluster database, including PUBLIC grants and inherited role membership. A
-separate backup login must use `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION
-BYPASSRLS`; revoke PUBLIC CONNECT on the production database and grant only that database to the
-backup login. Revoke inherited function execution grants and verify effective access. Do not grant
-backup mutation rights or ownership.
+| Disposition | Result |
+|---|---|
+| OP02-D01 canonical service identities | Compatible. Four dedicated non-login service identities use same-named primary groups and automatically allocated system IDs. |
+| OP02-D02 socket groups | Compatible. Use only anchor-socket, recovery-client and backup-authority-socket. backup-client is unnecessary and is removed from active instructions. |
+| OP02-D03 owner administration | Compatible. UID 1000 user is transport-authorized only by group; exact UID/actor mapping and owner signature are required for transitions. |
+| OP02-D04 home policy | Compatible. Explicit home fields under /var/lib are not created with useradd; OP-03 creates paths separately. Source and units do not derive configuration paths from HOME. |
+| OP02-D05 documentation reconciliation | Complete in this addendum and the active R1/B1 references below. Older proposal text is marked superseded or replaced. |
+| OP02-D06 owner commands | Prepared below. No identity, group, membership or directory commands were executed. |
 
-After separately generating the recovery credential into a protected temporary source, install it
-without putting its value in shell history or application configuration:
+#### Authoritative identity and membership matrix
 
-```sh
-sudo install -o ent3-recovery -g ent3-recovery -m 0400 /run/owner-secrets/ent3-recovery-db-password /etc/ent3/recovery/db-password
-sudo install -o root -g ent3-backup-client -m 0440 /run/owner-secrets/ent3-backup-db-password /etc/ent3/backup/db-password
-sudo findmnt -T /srv/ent3-backups/postgres
-sudo df -h /srv/ent3-backups/postgres /run
-sudo namei -l /srv/ent3-backups/postgres /mnt/ent3-keyvault
-```
+| OS identity | Primary group | Home field; not created at OP-02 | Shell | Permanent supplementary groups | systemd SupplementaryGroups | Role boundary |
+|---|---|---|---|---|---|---|
+| ent3-anchor | ent3-anchor | /var/lib/ent3/recovery-anchor | /usr/sbin/nologin | none | ent3-anchor-socket | Owns only the append-only generation ledger and anchor state. No recovery or database credential. |
+| ent3-recovery | ent3-recovery | /var/lib/ent3/recovery | /usr/sbin/nologin | none | ent3-anchor-socket ent3-recovery-client | Owns the recovery signing key and recovery database credential. Anchor access is through its authenticated socket. |
+| ent3-backup | ent3-backup | /var/lib/ent3/backup | /usr/sbin/nologin | none | ent3-backup-authority-socket | Owns its database passfile; reads backup configuration through its primary group. Uses a public age recipient only. |
+| ent3-backup-authority | ent3-backup-authority | /var/lib/ent3/backup-authority | /usr/sbin/nologin | none | ent3-backup-authority-socket | Owns only the manifest-signing private key. No database, recovery or age decryption credential. |
+| user (owner operator) | existing user primary group | /home/user | /bin/bash | ent3-recovery-client, only after separate owner approval | not a service | Interactive owner identity, UID 1000, owns its own mode-0600 owner key. It is not a service identity. |
 
-Initialize the generation ledger only in a confirmed empty configured directory; its CLI must refuse a
-non-empty ledger. Record the authority ID and recovery/owner public-key fingerprints offline. Conduct
-the permanent signing-key ceremony on the owner-controlled ceremony host, not the application or
-backup host. Keep the generation ledger under `ent3-anchor`, recovery signing material under
-`ent3-recovery`, and the age decryption identity on encrypted removable media held offline. The backup
-signer receives neither the recovery credential nor age identity.
+The service accounts have no permanent supplementary memberships. The SupplementaryGroups entries
+above are service-process groups supplied by the reviewed systemd units at runtime; they are not
+written into the service accounts' NSS group membership. The owner account's recovery-client
+membership is a separate, permanent user modification and requires separate owner approval. Do not
+change any other existing owner group membership.
 
-Before a future drill, verify destination capacity, filesystem/device identity, ownership, modes,
-tmpfs capacity for ciphertext, decompressed dump and work overhead, and availability/version of
-`pg_dump`, `pg_restore`, `psql`, `age`, and the signer. Proposed package command for owner review is
-`sudo apt install postgresql-client-18 age`; do not run it before package source, signature, and utility
-versions are approved. Restore only to a disposable PostgreSQL 18 instance with runtime disabled, a
-fresh scratch database, PUBLIC CONNECT revoked, isolated credentials, and explicit connection target.
-Preserve ownership, grants, RLS policies and function ownership during restoration.
+#### Socket access matrix
 
-The reviewed anchor entry point is `ent3-generation-anchor`; signer command is
-`ent3-backup-authority serve --config /etc/ent3/backup/signer.toml`. After owner review, unit files
-can be installed using these commands and the shown hardening settings:
+| Socket | Filesystem group and mode | Transport peer check | Authorized operation |
+|---|---|---|---|
+| /run/ent3-anchor/anchor.sock | ent3-anchor-socket; directory 0710, socket 0660 | Anchor accepts only the configured recovery-service UID through SO_PEERCRED. | Recovery service may read/advance the anchor using the exact generation protocol. Group membership alone does not pass the UID check. |
+| /run/ent3-recovery/authority.sock | ent3-recovery-client; directory 0710, socket 0660 | Daemon obtains SO_PEERCRED UID. validation_uids and transition_peers are disjoint; owner transition UID maps to one configured actor_id. | Validation peers can validate only. Owner peer can request a challenge and transition only with matching owner-signed evidence. |
+| /run/ent3-backup-authority/manifest.sock | ent3-backup-authority-socket; directory 0710, socket 0660 | Signer accepts only the configured ent3-backup UID through SO_PEERCRED. | Backup process can submit bounded manifests for signing; group membership alone does not pass the UID check. |
 
-```sh
-sudo install -o root -g root -m 0644 /run/owner-staging/ent3-anchor.service /etc/systemd/system/ent3-anchor.service
-sudo install -o root -g root -m 0644 /run/owner-staging/ent3-backup-signer.service /etc/systemd/system/ent3-backup-signer.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now ent3-anchor.service ent3-backup-signer.service
-sudo systemctl is-active ent3-anchor.service ent3-backup-signer.service
-```
+The directory/socket group grants permission to reach a socket. It does not authorize a recovery
+operation. The owner CLI challenge binds the exact transition, transition ID, actor, target and
+previous epoch, current generation, recovery evidence digest, key ID, issuance and expiry (at most
+two minutes). The daemon checks the peer UID-to-actor mapping, signature, request digest, evidence
+digest, current epoch and generation, expiration, and one-use transition ID. Replay IDs are durably
+consumed. Operation-specific database checks still gate transitions, including verification before
+activation. Adding user to
+recovery-client therefore grants transport access only; it does not by itself authorize a transition.
 
-The anchor unit's `ExecStart` is `/opt/ent3/venv/bin/ent3-generation-anchor` with
-`--ledger-directory /var/lib/ent3/recovery-anchor/ledger`, `--socket /run/ent3-anchor/anchor.sock`,
-the owner-issued `--authority-id`, the numeric recovery-service `--allowed-uid`, and numeric
-`--socket-gid` for `ent3-anchor-socket`. The signer unit's `ExecStart` is
-`/home/user/projects/ent3/.venv/bin/ent3-backup-authority serve --config
-/etc/ent3/backup/signer.toml`. Both units use dedicated `User=` and `Group=`, `UMask=0077`,
-`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, and narrow
-`ReadWritePaths=`. The signer socket group is `ent3-backup-client`; it is separate from the recovery
-and anchor groups. Recovery
-authority has an implemented daemon/configuration entry point and signed owner-authorization
-adapter; permanent keys, host identity and service installation still block permanent acceptance.
-After future installation, verify
-`systemctl is-active`, socket owner/group/mode, SO_PEERCRED allowlists, effective PostgreSQL grants,
-anchor head, and read-only state validation. Rollback stops only the newly installed unit, preserves
-the ledger and encrypted backups, and leaves authority inactive. Never regrant consumption to the app.
+#### Credential ownership matrix
+
+| Material | Owner and mode | Readable by | Explicitly unavailable to |
+|---|---|---|---|
+| Recovery private key at /etc/ent3/recovery/recovery-ed25519-private.pem | ent3-recovery:ent3-recovery, 0400 | Recovery daemon | Application, anchor, backup service, signer and owner CLI |
+| Recovery DB password at /etc/ent3/recovery/db-password | ent3-recovery:ent3-recovery, 0400 | Recovery daemon | Application, anchor, backup service, signer and owner CLI |
+| Anchor ledger under /var/lib/ent3/recovery-anchor/ledger | ent3-anchor:ent3-anchor, directory 0700 | Anchor service | Recovery service can use only the anchor socket; other services cannot access ledger files |
+| Backup passfile at /etc/ent3/backup/pgpass | ent3-backup:ent3-backup, 0400 | Backup helper, delivered as a protected systemd credential | Backup signer, recovery daemon, anchor, application and owner CLI |
+| Manifest signing private key at /etc/ent3/backup-authority/manifest-ed25519-private.pem | ent3-backup-authority:ent3-backup-authority, 0400 | Signer service | Backup helper, recovery daemon, anchor, application and owner |
+| Owner signing private key | user: owned by UID 1000, 0600, held in owner-controlled storage | Interactive owner CLI | Every service and the application |
+| age decryption identity | Owner-controlled encrypted offline media; never installed on this host | Owner during the separately authorized restore ceremony | All service identities and application |
+
+The backup helper verifies that its password file is a regular non-symlink file owned by its effective UID
+and has no group/other permission bits. Therefore no group grants backup credential access.
+The code also requires backup_root to be private (no group/other permission bits). The existing
+backup-client group adds no necessary permission: /etc/ent3/backup can be root:ent3-backup mode
+0750 with backup.toml root:ent3-backup mode 0640, while the private backup root is
+ent3-backup:ent3-backup mode 0700. The age recipient remains root:root mode 0444, and the pinned
+signer public key is root:ent3-backup mode 0440. Do not create backup-client. This keeps the signer
+socket group separate from the backup service's primary-group configuration access and owner-only
+passfile.
+
+#### Owner authorization and trust limitation
+
+The proposed development owner operator is the existing user account, UID 1000. The service TOML
+must map that numeric UID to the approved actor_id in transition_peers and must not also list UID
+1000 in validation_uids. The owner public key is pinned by key ID in the daemon config; the private
+key remains user-owned and is loaded only by the local administrative CLI.
+
+The host administrator remains trusted. A privileged administrator can alter daemon configuration
+or binaries, impersonate local UIDs, or read/replace host-resident key files. This local boundary
+does not protect against a malicious root-equivalent host administrator or a complete host rollback.
+Owner-controlled key custody and host administration remain part of the trust model.
+
+#### Owner-executed identity commands (proposal only; not executed)
+
+Run the service identity block before the separately approved owner-group step. It creates no
+directories, keys, credentials, database roles or services. Compatible existing system groups/users
+are verified and reused without mutation; name, ID, primary-group, home, shell, membership or
+sudo/docker conflicts fail closed. System UIDs and GIDs are allocated by Ubuntu. The block expects
+empty socket-group member lists; do not run it after adding user to recovery-client.
+
+~~~sh
+rtk proxy bash -c '
+set -eu
+fail() { printf "STOP: %s\n" "$*" >&2; exit 1; }
+
+check_group() {
+  name=$1
+  entry=$(getent group "$name" || true)
+  if [ -n "$entry" ]; then
+    gid=$(printf "%s\n" "$entry" | cut -d: -f3)
+    members=$(printf "%s\n" "$entry" | cut -d: -f4)
+    gid_owner=$(getent group "$gid" | cut -d: -f1)
+    [ "$gid" -ge 100 ] && [ "$gid" -lt 1000 ] || fail "group $name is not an allocated system group"
+    [ "$gid_owner" = "$name" ] || fail "GID for $name is aliased or conflicting"
+    [ -z "$members" ] || fail "group $name has unexpected NSS members"
+  fi
+}
+
+ensure_group() {
+  name=$1
+  entry=$(getent group "$name" || true)
+  if [ -n "$entry" ]; then
+    gid=$(printf "%s\n" "$entry" | cut -d: -f3)
+    printf "verified existing group: %s gid=%s\n" "$name" "$gid"
+  else
+    rtk proxy sudo groupadd --system "$name"
+    gid=$(getent group "$name" | cut -d: -f3)
+    printf "created group: %s gid=%s\n" "$name" "$gid"
+  fi
+}
+
+check_account() {
+  name=$1
+  home=$2
+  entry=$(getent passwd "$name" || true)
+  if [ -z "$entry" ]; then
+    return 0
+  fi
+  uid=$(printf "%s\n" "$entry" | cut -d: -f3)
+  gid=$(printf "%s\n" "$entry" | cut -d: -f4)
+  actual_home=$(printf "%s\n" "$entry" | cut -d: -f6)
+  shell=$(printf "%s\n" "$entry" | cut -d: -f7)
+  group_entry=$(getent group "$name" || true)
+  [ -n "$group_entry" ] || fail "primary group for $name is missing"
+  primary_gid=$(printf "%s\n" "$group_entry" | cut -d: -f3)
+  uid_owner=$(getent passwd "$uid" | cut -d: -f1)
+  groups=$(id -nG "$name")
+  [ "$uid" -ge 100 ] && [ "$uid" -lt 1000 ] || fail "account $name is not an allocated system account"
+  [ "$uid_owner" = "$name" ] || fail "UID for $name is aliased or conflicting"
+  [ "$gid" = "$primary_gid" ] || fail "account $name has the wrong primary group"
+  [ "$actual_home" = "$home" ] || fail "account $name has the wrong home field"
+  [ "$shell" = /usr/sbin/nologin ] || fail "account $name has an interactive shell"
+  [ "$groups" = "$name" ] || fail "account $name has unexpected permanent supplementary groups"
+  case " $(id -nG "$name") " in
+    *" sudo "*|*" docker "*) fail "account $name has privileged host group access" ;;
+  esac
+}
+
+ensure_account() {
+  name=$1
+  home=$2
+  entry=$(getent passwd "$name" || true)
+  if [ -n "$entry" ]; then
+    uid=$(printf "%s\n" "$entry" | cut -d: -f3)
+    gid=$(printf "%s\n" "$entry" | cut -d: -f4)
+    printf "verified existing account: %s uid=%s gid=%s\n" "$name" "$uid" "$gid"
+  else
+    rtk proxy sudo useradd --system --no-create-home --home-dir "$home" \
+      --shell /usr/sbin/nologin --gid "$name" "$name"
+    uid=$(id -u "$name")
+    gid=$(id -g "$name")
+    printf "created account: %s uid=%s gid=%s\n" "$name" "$uid" "$gid"
+  fi
+}
+
+check_group ent3-anchor
+check_group ent3-recovery
+check_group ent3-backup
+check_group ent3-backup-authority
+check_group ent3-anchor-socket
+check_group ent3-recovery-client
+check_group ent3-backup-authority-socket
+check_account ent3-anchor /var/lib/ent3/recovery-anchor
+check_account ent3-recovery /var/lib/ent3/recovery
+check_account ent3-backup /var/lib/ent3/backup
+check_account ent3-backup-authority /var/lib/ent3/backup-authority
+
+ensure_group ent3-anchor
+ensure_group ent3-recovery
+ensure_group ent3-backup
+ensure_group ent3-backup-authority
+ensure_group ent3-anchor-socket
+ensure_group ent3-recovery-client
+ensure_group ent3-backup-authority-socket
+
+ensure_account ent3-anchor /var/lib/ent3/recovery-anchor
+ensure_account ent3-recovery /var/lib/ent3/recovery
+ensure_account ent3-backup /var/lib/ent3/backup
+ensure_account ent3-backup-authority /var/lib/ent3/backup-authority
+'
+~~~
+
+If a name exists but fails a check, stop for owner review. Do not change its UID, GID, home, shell,
+membership or files in place. If an existing compatible identity passes every check, the block leaves
+it unchanged. Record the allocated IDs for OP-03 service configuration; never copy numeric examples
+from this package.
+
+Only after separate owner approval, add the development owner to the recovery socket transport group:
+
+~~~sh
+rtk proxy id -u user
+# Proceed only if this prints 1000 and the owner separately approves the membership change.
+rtk proxy sudo usermod --append --groups ent3-recovery-client user
+~~~
+
+This command must not be combined with service account creation. It preserves all existing user
+memberships. After approval, verify that user is the only supplementary member of recovery-client
+and that the daemon maps UID 1000 only to the intended transition actor. Membership alone does not
+authorize a transition.
+
+#### Post-creation verification
+
+~~~sh
+rtk proxy id ent3-anchor
+rtk proxy getent passwd ent3-anchor
+rtk proxy id ent3-recovery
+rtk proxy getent passwd ent3-recovery
+rtk proxy id ent3-backup
+rtk proxy getent passwd ent3-backup
+rtk proxy id ent3-backup-authority
+rtk proxy getent passwd ent3-backup-authority
+rtk proxy getent group ent3-anchor-socket
+rtk proxy getent group ent3-recovery-client
+rtk proxy getent group ent3-backup-authority-socket
+rtk proxy systemctl show ent3-generation-anchor.service ent3-recovery.service ent3-backup.service ent3-backup-authority.service -p User -p Group -p SupplementaryGroups
+~~~
+
+Verify that all service users have the stated home/shell/primary group, no permanent supplementary
+groups, and no sudo/docker membership. Verify systemd SupplementaryGroups separately from NSS
+membership. Verify allocated numeric IDs in the strict configs and SO_PEERCRED mappings before
+starting any unit. The owner account's optional group membership is verified separately with
+id user and getent group ent3-recovery-client.
+
+#### Non-destructive rollback for newly created, unused identities/groups
+
+Rollback is a separate owner action. First confirm all four units are inactive, no process runs under
+the service UIDs, no key/config/ledger/backup files are owned by those IDs, and no other account is a
+member of a group being removed. Never use userdel -r. Never delete OP-03 state, credentials, keys,
+archives, or directories as an identity rollback.
+
+Use the provisioning output to fill the arrays with only identities and groups marked created by
+this OP-02A run. Do not include names marked verified-existing. Confirm no corresponding files,
+running processes or unit installations exist. Do not remove an account whose primary group was
+verified-existing: userdel may remove that empty same-named group automatically. If that case occurs,
+stop for a separately reviewed removal method. Check whether each newly created group remains after
+user removal before attempting groupdel.
+
+~~~sh
+created_users=()  # Fill only from the recorded "created account" output.
+created_groups=() # Fill only from the recorded "created group" output.
+for name in "${created_users[@]}"; do
+  rtk proxy sudo userdel "$name"
+done
+for name in "${created_groups[@]}"; do
+  if getent group "$name" >/dev/null; then
+    rtk proxy sudo groupdel "$name"
+  fi
+done
+~~~
+
+Remove user from recovery-client only if this provisioning added that membership and a separately
+authorized rollback approves its removal:
+
+~~~sh
+rtk proxy sudo gpasswd --delete user ent3-recovery-client
+~~~
+
+Never remove a pre-existing compatible account/group or any group with unexpected members. Do not
+remove owner memberships, service data or key material without separate authorization.
+
+### OP-03A-R1 deployment configuration reconciliation (2026-12-06)
+
+This addendum is the active R1/R2/B1 filesystem, unit and artifact-deployment reconciliation. The
+authoritative matrix and exact manual directory commands are in
+`20_OP_03A_PROTECTED_FILESYSTEM_AND_SERVICE_PREPARATION.md`. This package's proposed anchor,
+recovery, signer and backup executable paths now use `/opt/ent3/venv/bin`; do not use prior
+`/usr/local/bin` or `/usr/local/libexec` variants. `RuntimeDirectoryGroup` is unsupported by the
+host systemd 255.4 and must not appear in units.
+
+systemd `RuntimeDirectory=` creates each runtime directory as the unit's primary user/group at
+mode 0750. The anchor and recovery Unix-socket implementations change the parent group/mode to the
+configured socket GID and 0710 before binding, using their supplementary socket groups; socket files
+are mode 0660 and carry the configured socket GID. The signer uses `ExecStartPre` chgrp/chmod
+commands to set `/run/ent3-backup-authority` to group `ent3-backup-authority-socket`/0710 before
+launch; signer code sets socket group/mode before listen. Keep the
+separate primary credential groups and socket groups. Keep each peer UID check (recovery UID 994 at
+the anchor, owner UID 1000 mapped only as a transition peer at recovery, and backup UID 993 at the
+signer). No tmpfiles.d rule is used alongside RuntimeDirectory: that would compete with systemd's
+directory lifecycle and metadata. Unit startup must fail closed if socket group/mode application
+fails; the code refuses non-socket collisions and removes only its own stale/created socket inode.
+
+The recovery unit requires and follows `ent3-generation-anchor.service`. It writes only the recovery
+state/replay directories and its socket runtime directory; `/var/log/ent3/recovery` remains journal
+only because the approved root:recovery 0750 mode is not service-writable. The signer writes only
+its socket directory; it has no database, age, or recovery credential. The manual backup helper
+stages ciphertext and same-filesystem publication under `/srv/ent3-backups/postgres`; it is not
+installed as a recurring service or timer by this package.
+
+The repository's tracked `uv.lock` pins the Python 3.12 runtime dependency graph with distribution
+hashes; the project requires uv 0.12.0 and pins setuptools 84.2.1 as build backend. OP-03C-A prepared
+the wheel and locked binary wheelhouse from checkpoint `42703f89e20a4aa613b4713305671720b1d35de2`
+in an unprivileged temporary directory, then verified an offline disposable Python 3.12 install.
+Permanent deployment still requires owner approval of the artifact inventory and an independently
+authenticated wheel digest. The corrected procedure installs hash-locked runtime requirements with
+the explicit `/usr/bin/python3.12` venv interpreter and installs the verified wheel offline with
+`--no-deps`; it does not use `uv sync --no-install-project`. No editable install, Conda environment,
+or project-checkout import path is allowed. Installed code and console scripts must remain
+root-owned and non-writable by service identities. See
+`20_OP_03A_PROTECTED_FILESYSTEM_AND_SERVICE_PREPARATION.md` and
+`21_OP_03C_A_ARTIFACT_PREPARATION_REPORT.md` for the tested commands, inventory, and remaining gates.
+
+OP-03A-R1 verified `/srv/ent3-backups/postgres` is outside both the Docker volume directory and Git
+root, but is on the same `/dev/nvme1n1p2` ext4 filesystem and physical NVMe device as both. It is
+conditionally acceptable only for the initial development encrypted backup and isolated restoration
+drill, with owner acknowledgement, capacity-reserve monitoring and strict `ent3-backup:ent3-backup`
+0700 destination ownership. The dump and manifest payloads are age-encrypted; detached signature,
+checksums and set index are plaintext metadata at 0600 under the private directory. No on-host
+filesystem encryption layer was visible. This does not protect against disk/host/site loss; a future
+independent storage failure domain is required for disaster recovery.
+
+OP-03B owner-reported completion: all 17 approved persistent directories were created and verified;
+the exact path, owner, group, and mode registry is recorded in report 20. The verified deployment
+parent is `/opt/ent3` root:root 0755, and `/srv/ent3-backups/postgres` is
+`ent3-backup:ent3-backup` 0700. On 2026-12-06 `/` was `/dev/nvme1n1p2`, ext4, with approximately
+2.6 TB available. That is the same physical storage failure domain as PostgreSQL data. Owner
+reported no symbolic links in the provisioned directory trees; the unprivileged cross-check could
+not traverse two mode-0700 leaves. This does not establish service isolation by directory metadata
+alone. Track free bytes and inode use before each operation and backup growth after publication;
+the same-host destination remains conditional for the initial development backup/restoration drill
+only and cannot protect against full disk or host loss. Independent backup storage remains required.
+
 
 ## Rollback and authorization boundary
 
@@ -1317,6 +1538,48 @@ verified encrypted backups and keys, and removes only incomplete artifacts after
 destructive role/key/archive removal needs a separate owner instruction. No package authorizes
 privileged execution, key generation, backup/restore, runtime activation, migration of `ent3_dev`,
 rootful Docker, or removal of the persistent PostgreSQL volume.
+
+## OP-03D-A configuration and deployment reconciliation (2026-12-06)
+
+The owner reports OP-03C permanent installation accepted at `/opt/ent3/releases/0.1.0` and
+`/opt/ent3/venv`, using `/usr/bin/python3.12`, ENT3 0.1.0, and the reviewed application wheel digest
+`c778ce6b5d26d6684ab9bdfd251a9590a07c19e416ad5eec0e067c1c79d8bd08`. Fourteen runtime dependencies,
+`pip check`, five root-owned executable entries, five identity-scoped help invocations, and the
+service-account effective write-denial checks were reported passing. No service was started. This is
+owner-reported installation evidence, not service activation acceptance.
+
+The anchor has no configuration file: its implemented configuration is the CLI arguments in the
+unit. The R1 anchor unit above is reconciled to use actual recovery peer UID 994 and socket GID 978,
+with a placeholder for the owner-approved authority ID. Its implementation changes runtime directory
+and socket access before binding, so the former environment file and `ExecStartPost` commands are
+removed. The recovery TOML retains UID 1000 only as a signed transition peer; validation peer UID,
+actor ID, authority/key IDs, database names, credentials, and OP-04/OP-05 material remain unresolved.
+
+The signer unit uses `ExecStartPre` to set its owned runtime directory to socket GID 976/mode 0710.
+The signer implementation sets the socket GID/mode 976/0660 before `listen()`. This removes the
+prior `ExecStartPost` readiness/permission gap while retaining the distinct primary credential group
+GID 979 and socket-access group GID 976. Corrected temporary copies of anchor, recovery, and signer
+units passed `systemd-analyze verify` on systemd 255.4 with exit code 0 and no diagnostics after the
+accepted executable installation. This is static verification only; database readiness and service
+runtime isolation remain pending.
+
+B1's 14-day retention routine remains preview-only and hold-aware; there is no automatic deletion.
+No backup timer is proposed. The age-encrypted dump and manifest implementation is mandatory, but
+the proposed 200 GiB free-space floor, 50 GiB warning, and 100 GiB maximum are not enforced config
+fields and remain unapproved operational controls. The 2.6 TB `/dev/nvme1n1p2` ext4 destination is
+outside the PostgreSQL data-volume path and Git checkout but shares their physical NVMe failure
+domain. It is conditionally acceptable only for the initial development backup/restoration drill;
+independent storage is still required for disk/host loss protection. See
+`20_OP_03A_PROTECTED_FILESYSTEM_AND_SERVICE_PREPARATION.md` and
+`23_OP_03D_A_OPERATIONAL_CONFIGURATION_PREPARATION.md` for complete templates, inventory, and
+staged installation gates.
+
+OP-04A capacity clarification: the proposed 50 GiB warning and 100 GiB operational maximum apply to
+aggregate destination usage (completed sets plus staging remnants), not per-set size. The proposed
+200 GiB reserve is to remain available after projected backup growth. These are owner-approval
+gates, not code-enforced limits; 100 GiB is not a hard quota. Manual read-only checks must include
+staging remnants, other filesystem use, free inodes, growth projection, and separate tmpfs capacity
+for any later restore. Preserve the same-NVMe limitation.
 
 ## References
 

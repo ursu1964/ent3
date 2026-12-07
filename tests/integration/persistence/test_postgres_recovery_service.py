@@ -37,7 +37,9 @@ _HOST = os.environ.get("ENT3_RECOVERY_TEST_DB_HOST", "127.0.0.1")
 _PORT = int(os.environ.get("ENT3_RECOVERY_TEST_DB_PORT", "55432"))
 _DATABASE = os.environ.get("ENT3_RECOVERY_SERVICE_TEST_DB_NAME", "")
 _PASSWORD_FILE = Path(os.environ.get("ENT3_RECOVERY_TEST_DB_PASSWORD_FILE", "/nonexistent"))
-_BOOTSTRAP_PASSWORD = Path("/home/user/.config/ent3/secrets/postgres_bootstrap_password")
+_BOOTSTRAP_PASSWORD = Path(
+    os.environ.get("ENT3_RECOVERY_TEST_BOOTSTRAP_DB_PASSWORD_FILE", "/nonexistent")
+)
 
 pytestmark = pytest.mark.skipif(
     not _DATABASE or _DATABASE in {"ent3_dev", "ent3_test"} or not _PASSWORD_FILE.is_file(),
