@@ -449,3 +449,122 @@ The owner reports that the REL-C12 protected tools and rollback copies passed th
 The 0.1.0 wheel and existing shared `/opt/ent3/venv` were checked for continued presence and expected version/functionality. Byte-for-byte preservation of the 0.1.0 environment is **not established**, because no complete pre-upgrade environment inventory was available. This limitation remains explicit; no claim of byte-for-byte environment preservation is made.
 
 This acceptance entry records owner-provided consolidated verification evidence; no privileged verification command was executed as part of this documentation update. No database, service, backup, or storage operation was performed. P01-T03 remains **PARTIAL — ACCEPTANCE PENDING**.
+
+## OP-03C-VAL06–VAL08 — ENT3 0.3.0 reproducible artifact and protected deployment acceptance (2026-12-07)
+
+The owner accepted VAL-08 consolidated operational verification. This addendum records the
+ENT3 0.3.0 build, minimal deployment set, protected installation, and accepted verification
+results. It supplements the historical 0.1.0 and 0.2.0 records above; it does not replace or
+rewrite their artifact, regression, or installation evidence.
+
+### VAL-06 — reproducible artifact provenance
+
+The application source was taken only from commit
+`f79116811e3bc61c3620c3ce11b284ae471b1bc1` using two independent `git archive` extractions.
+The archive SHA-256 was
+`84815a9b8b922ce7e5a5928f1579e2d5bcafe4df655f0c7a915a065d93d9cde3` (2,017,280 bytes).
+Both unprivileged offline builds used CPython 3.12.3, uv 0.12.0, setuptools 84.2.1,
+`SOURCE_DATE_EPOCH=1796655251`, `TZ=UTC`, `LC_ALL=C`, and `PYTHONHASHSEED=0`, with separate
+empty uv caches. Both builds exited 0 and produced the 96,958-byte wheel
+`ent3-0.3.0-py3-none-any.whl`, SHA-256
+`a757e30b926a1ab9d6b4559b02b5819bb691a36f61840cd2bc2cbebb39f04b37`.
+
+The two wheels were byte-for-byte identical. All 39 ZIP members had matching order, contents,
+timestamps, compression and inspected metadata; wheel `RECORD` validated the 38 payload
+members. Metadata records ENT3 0.3.0, Python `>=3.12,<3.13`, and all five console entry
+points. The committed `uv.lock` dependency graph, package versions, sources and hashes match
+the previously accepted lock; the root ENT3 version is the release-specific change. The
+14 runtime wheels and separate setuptools build wheel matched their lock hashes. These are
+local reproducibility and lock-consistency results, not publisher signatures or independent
+publisher attestations. Full VAL-06 build evidence and the 43-entry evidence manifest remain
+at `/tmp/ent3-val06-f791168/`.
+
+The disposable offline 0.3.0 installation passed `pip check`; its exact inventory was ENT3
+0.3.0, 14 runtime dependencies, and pip 24.0, with no unexpected distribution. The import
+resolved inside the disposable venv, all five CLI `--help` checks passed, and validation
+configuration smoke checks accepted enabled and disabled modes while rejecting nine
+missing, contradictory, malformed, duplicate, owner-UID, negative-UID or overlapping-peer
+cases. No database was contacted or service started. The accepted VAL-04 regression baseline
+remains **258 passed, 0 skipped, 0 failed**; it was not rerun as part of artifact preparation.
+
+### VAL-07 — minimal deployment set and protected installation
+
+The minimal deployment bundle is `/tmp/ent3-val07a-f791168/deployment-inputs`, separate
+from the 43-entry build-evidence manifest. It contains exactly 20 files (19 files covered
+by `SHA256SUMS` plus that manifest), totaling 17,023,664 bytes, and only the `wheelhouse`
+subdirectory. The deployment set includes the application wheel, pinned runtime
+requirements, committed `uv.lock`, source marker, 14 runtime wheels, runtime wheel inventory,
+and checksum manifest. It excludes the setuptools build-only wheel and build evidence.
+The independently pinned manifest SHA-256 is
+`dde24772c0463bd3fb667fc47094e3edede24dc09be7e82d3be188fc800328c9`.
+
+The owner accepted the protected installation under
+`/opt/ent3/releases/0.3.0`, with its virtual environment at
+`/opt/ent3/releases/0.3.0/venv`. Version-specific protected tools are under
+`/root/ent3-release-tools-0.3.0`. The existing 0.1.0 and 0.2.0 releases, shared
+`/opt/ent3/venv`, 0.2.0 protected tools, and 0.2.0 rollback files were preserved.
+No configuration was installed and no release activation was performed.
+
+Final VAL-07 deployment script pins, all owner-owned mode `0600` at preparation time:
+
+| Script | Size | SHA-256 |
+|---|---:|---|
+| `/tmp/ent3-export-release-0.3.0.py` | 7,560 bytes | `3492e751d839a0f6527c50527f4d45cc7e5e5be53aaa3dd1f16b0a3b08c9da1c` |
+| `/tmp/ent3-release-copy-0.3.0.py` | 29,972 bytes | `f4863c1cfec269f6e8b64aa8f2460811f976c0dc07ec8176ae7b7bbb568a0d99` |
+| `/tmp/ent3-stage-release-0.3.0.sh` | 2,673 bytes | `7a9168a63f3fd42203f5c2ac025913f3bfe9ccfaf7143dbc7aafc4ddcae2ec45` |
+| `/tmp/ent3-install-release-0.3.0.sh` | 9,005 bytes | `9a5bd3fd3c90670c2ac54be054945893ba1da4195717e4615db83fda990258b5` |
+| `/tmp/ent3-transfer-release-tools-0.3.0.sh` | 11,706 bytes | `4520e0a238eb2f49261b451b2688a4afe17988651fb7adc418a18f33d81e644d` |
+| `/tmp/ent3-op03c-val07a-verify.sh` | 37,255 bytes | `7b9d731aae34b7f553e47bafda4fc1a15d7d56d82ab7118d5927981723c5e3c5` |
+
+VAL-07C-01 independently rechecked all six script sizes, UID:GID ownership `1000:1000`,
+mode `0600`, and accepted SHA-256 pins. The deployment manifest digest matched; all 19
+manifest entries passed; the exact file set was 20 files and 17,023,664 bytes. All five
+unprivileged self-tests passed. The receiver reported 17 isolated positive and adversarial
+checks; staging and installation invocation-environment checks passed; the transfer test
+verified three pinned tool inputs sequentially and rejected existing destinations without
+overwrite; verifier self-tests covered ACLs, owner group normalization, and systemd empty,
+matching, unrelated and failed-query cases. No protected destination was created during
+VAL-07C-01.
+
+REL-C01–REL-C12 and VER-C01–VER-C07 corrections are retained in the final procedures:
+unprivileged descriptor-based source reads and bounded transfer; no-follow traversal and
+no-replace publication; pinned sizes and hashes; protected parent and ACL checks; isolated
+privileged invocation and trusted working directory; offline binary-only hash-locked
+installation; interpreter target checks; exact package inventory and special-file rejection;
+initialized owner supplementary groups; rollback integrity; and unfiltered, fail-closed
+systemd queries. VAL-DEP-C01–C03 additionally make validation smoke failures require the
+expected Pydantic `ValidationError` details, run `pip check` for preserved 0.2.0, and require
+checksum gates before owner execution.
+
+### VAL-08 — accepted consolidated operational verification
+
+The owner accepted VAL-08 as the consolidated operational verification for the protected
+0.3.0 installation. Its accepted scope covered release and venv ownership, modes, ACLs,
+artifact hashes and interpreter links; installed version and exact dependency inventory with
+`pip check` and import isolation; effective write denial for all four service identities;
+owner UID 1000 supplementary-group initialization; all five CLI help checks under their
+intended identities; validation-enabled and validation-disabled configuration smoke tests;
+preservation checks for earlier releases and the 0.2.0 protected tools and rollback copies;
+and unchanged systemd activation state. These results establish protected installation
+verification, not service activation or operational readiness.
+
+The 0.1.0 and 0.2.0 environments retain their respective byte-for-byte limitations. For
+0.1.0, the wheel and shared `/opt/ent3/venv` were checked for continued presence and expected
+version/functionality, but no complete pre-upgrade environment inventory exists to prove
+byte-for-byte preservation. For 0.2.0, its release wheel, versioned venv and `pip check`
+were verified; byte-for-byte preservation cannot be established without a complete
+pre-upgrade environment inventory. No claim of byte-for-byte preservation is made for
+either earlier environment.
+
+### Acceptance status
+
+| Requirement | Status |
+|---|---|
+| VAL-D08 — T04/T05 task authorization integration | **PARTIAL**; integration remains deferred |
+| VAL-D10 — separate versioned protected deployment | **COMPLETE** for the protected 0.3.0 release and accepted consolidated verification |
+| Release/service activation | **DEFERRED** pending separate approval |
+| Operational backup execution | **DISABLED** |
+| P01-T03 | **PARTIAL — ACCEPTANCE PENDING** |
+
+This addendum records the owner's accepted VAL-08 verification. No service activation,
+database operation or backup execution is authorized by this documentation update.
