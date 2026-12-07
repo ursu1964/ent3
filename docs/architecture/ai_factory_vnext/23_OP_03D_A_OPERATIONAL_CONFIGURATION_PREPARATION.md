@@ -582,3 +582,297 @@ review. VAL-04 establishes isolated regression evidence only. Protected 0.3.0 ar
 installation, configuration installation, service activation, database provisioning, and
 operational backup execution remain separately gated. `P01-T03` remains **PARTIAL — ACCEPTANCE
 PENDING**.
+
+## OP-03D-B5 acceptance and finalized 0.3.0 configuration reconciliation
+
+This addendum supersedes the earlier review drafts in sections 4–5 where they contain unresolved
+angle-bracket values or `/opt/ent3/venv` executable paths. It records approved configuration
+decisions and finalized review templates for the installed ENT3 0.3.0 release; it does not record
+configuration installation or service activation. File modes and owners below are the approved
+targets, not claims that these configuration files have been installed.
+
+### CFG-D01–D10 approved decision register
+
+| ID | Approved decision |
+|---|---|
+| D01 | Recovery database: `ent3_dev`. |
+| D02 | Backup source database: `ent3_dev`. |
+| D03 | Owner transition actor ID: `owner-uid-1000`, bound to UID 1000. |
+| D04 | Owner authorization key ID: `owner-ed25519-dev-01`. |
+| D05 | Recovery authority ID: `dev-recovery`. |
+| D06 | Recovery socket validation: `validation_enabled = false`. |
+| D07 | Disabled validation peer set: `validation_uids = []`. |
+| D08 | Owner administration config path: `/home/user/.config/ent3/recovery/admin.toml`. |
+| D09 | Owner authorization private key remains in owner-controlled encrypted removable custody. |
+| D10 | Age decryption identity remains in owner-controlled encrypted removable custody. |
+
+These approved values preserve the separation between validation and owner transition identities.
+No UID 1000 validation permission is introduced. External removable media and its eventual mount
+path have not been provisioned; no private key path for that media is guessed.
+
+### CFG-C01–C06 reconciliations
+
+| Finding | Reconciled result |
+|---|---|
+| C01 — deployment paths | All three reviewed permanent units below invoke explicit entry points under `/opt/ent3/releases/0.3.0/venv/bin`. The shared `/opt/ent3/venv` and older 0.1.0/0.2.0 release paths are not used by these unit templates. |
+| C02 — service identities | Anchor `995:982` supplementary `978`; recovery `994:981` supplementary `978,977`; backup `993:980` supplementary `976`; backup authority `992:979` supplementary `976`. Credential groups remain distinct from socket-access groups. Owner UID 1000 is used only for signed owner transitions. |
+| C03 — recovery validation contract | The 0.3.0 recovery template explicitly sets `validation_enabled = false` and `validation_uids = []`. Owner-signed transition configuration remains separate. |
+| C04 — signer schema | The signer TOML contains exactly the four implemented fields: `socket_path`, `private_key_file`, `authorized_uid`, and `socket_gid`. |
+| C05 — backup storage identity | Filesystem and LUKS UUIDs remain unknown and unset. They are omitted rather than guessed; operational validation must fail closed until STOR provisioning supplies them. |
+| C06 — mount directory modes | Required metadata is: unmounted `/srv/ent3-backups` root:root `000`; mounted filesystem root root:ent3-backup `0710`; mounted `postgres` directory ent3-backup:ent3-backup `0700`. The owner reported `CFG-C06_STORAGE=FAIL`; the cause is not available because diagnostics were suppressed and is not inferred here. |
+
+### Finalized 0.3.0 systemd review templates
+
+The following are complete review templates for the three proposed units. Target ownership is
+`root:root`, mode `0644`. Runtime directories are created by systemd and the signer unit's ordered
+`ExecStartPre` commands set its socket-access group and traversal mode before `ExecStart`; the
+signer must establish socket ownership and restricted socket permissions before listening. The
+units were previously checked as temporary review copies with `systemd-analyze verify` exit status
+0 and no diagnostics. They remain uninstalled and inactive.
+
+#### `/etc/systemd/system/ent3-generation-anchor.service`
+
+```ini
+[Unit]
+Description=ENT3 local append-only recovery generation anchor
+
+[Service]
+Type=simple
+User=ent3-anchor
+Group=ent3-anchor
+SupplementaryGroups=ent3-anchor-socket
+ExecStart=/opt/ent3/releases/0.3.0/venv/bin/ent3-generation-anchor --ledger-directory /var/lib/ent3/recovery-anchor/ledger --socket /run/ent3-anchor/anchor.sock --authority-id dev-recovery --allowed-uid=994 --socket-gid=978
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/ent3/recovery-anchor /run/ent3-anchor
+RuntimeDirectory=ent3-anchor
+RuntimeDirectoryMode=0750
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### `/etc/systemd/system/ent3-recovery.service`
+
+```ini
+[Unit]
+Description=ENT3 trusted recovery authority
+After=ent3-generation-anchor.service network-online.target
+Requires=ent3-generation-anchor.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ent3-recovery
+Group=ent3-recovery
+SupplementaryGroups=ent3-anchor-socket ent3-recovery-client
+ExecStart=/opt/ent3/releases/0.3.0/venv/bin/ent3-recovery-authority serve --config /etc/ent3/recovery/service.toml
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/ent3/recovery /run/ent3-recovery
+RuntimeDirectory=ent3-recovery
+RuntimeDirectoryMode=0750
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### `/etc/systemd/system/ent3-backup-authority.service`
+
+```ini
+[Unit]
+Description=ENT3 backup manifest signing authority
+
+[Service]
+Type=simple
+User=ent3-backup-authority
+Group=ent3-backup-authority
+SupplementaryGroups=ent3-backup-authority-socket
+ExecStartPre=/usr/bin/chgrp ent3-backup-authority-socket /run/ent3-backup-authority
+ExecStartPre=/usr/bin/chmod 0710 /run/ent3-backup-authority
+ExecStart=/opt/ent3/releases/0.3.0/venv/bin/ent3-backup-authority serve --config /etc/ent3/backup-authority/service.toml
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/run/ent3-backup-authority
+RuntimeDirectory=ent3-backup-authority
+RuntimeDirectoryMode=0750
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The signer `ExecStartPre` commands run as UID 992, primary GID 979, supplementary GID 976. They
+operate only on the service's own systemd-created runtime directory. A failure prevents signer
+startup. Socket creation and restrictive socket mode remain the signer's responsibility before it
+accepts connections. Credential files are not made readable by the socket group.
+
+### Finalized 0.3.0 configuration review templates and readiness
+
+The TOML files below are target templates only. Target system configuration ownership is
+`root:service-primary-group`, mode `0640`, except the owner admin file (`user:user`, `0600`). No
+incomplete template is authorized for installation.
+
+#### `/etc/ent3/recovery/service.toml`
+
+```toml
+authority_id = "dev-recovery"
+recovery_key_id = "recovery-ed25519-dev-01"
+recovery_private_key_file = "/etc/ent3/recovery/recovery-ed25519-private.pem"
+state_file = "/var/lib/ent3/recovery/state.json"
+owner_default_key_id = "owner-ed25519-dev-01"
+owner_public_key_files = { "owner-ed25519-dev-01" = "/etc/ent3/recovery/owner-ed25519-public.pem" }
+owner_authorization_ledger = "/var/lib/ent3/recovery/owner-authorizations"
+anchor_socket = "/run/ent3-anchor/anchor.sock"
+authority_socket = "/run/ent3-recovery/authority.sock"
+socket_gid = 977
+validation_enabled = false
+validation_uids = []
+transition_peers = [{ uid = 1000, actor_id = "owner-uid-1000" }]
+
+[database]
+host = "127.0.0.1"
+port = 55432
+database = "ent3_dev"
+username = "ent3_recovery_service"
+password_file = "/etc/ent3/recovery/db-password"
+connect_timeout = 5
+```
+
+Schema values and paths above are approved and match the 0.3.0 contract. The file is not ready to
+install or start until OP-05 provisions the database role and credential at the declared path.
+Recovery state/ledger initialization and service activation remain separate gated actions.
+
+#### `/etc/ent3/backup-authority/service.toml`
+
+```toml
+socket_path = "/run/ent3-backup-authority/manifest.sock"
+private_key_file = "/etc/ent3/backup-authority/manifest-ed25519-private.pem"
+authorized_uid = 993
+socket_gid = 976
+```
+
+This is the exact four-field signer schema. The key pair is owner-reported accepted and verified
+below. Installation and signer activation still require separate approval and unit review.
+
+#### `/etc/ent3/backup/backup.toml`
+
+```toml
+approved_host = "127.0.0.1"
+approved_port = 55432
+approved_database = "ent3_dev"
+backup_mountpoint = "/srv/ent3-backups"
+backup_root = "/srv/ent3-backups/postgres"
+expected_filesystem_type = "ext4"
+expected_mapper_name = "ent3-backup-vault"
+expected_luks_type = "LUKS2"
+expected_partition_partuuid = "4dec5dac-a0a7-4f2c-8f47-ca4d6a563e93"
+expected_disk_by_id = "/dev/disk/by-id/nvme-eui.e8238fa6bf530001001b448b4ab98907"
+expected_mount_options = "rw,nodev,nosuid,noexec"
+expected_service_uid = 993
+expected_service_gid = 980
+minimum_free_after_bytes = 214748364800
+minimum_free_inodes = 10000
+aggregate_warning_bytes = 53687091200
+aggregate_max_bytes = 107374182400
+retention_days = 14
+automatic_deletion = false
+automatic_scheduling = false
+age_recipient_file = "/etc/ent3/backup/age-recipient.txt"
+signer_socket = "/run/ent3-backup-authority/manifest.sock"
+manifest_public_key_file = "/etc/ent3/backup/manifest-ed25519-public.pem"
+expected_signer_key_id = "d64f5e3807ddc0b0cb5b33ed2ce2ed4def13cba7973767823e1781575f37ea6e"
+pg_dump_binary = "/usr/lib/postgresql/18/bin/pg_dump"
+pg_restore_binary = "/usr/lib/postgresql/18/bin/pg_restore"
+psql_binary = "/usr/lib/postgresql/18/bin/psql"
+age_binary = "/usr/bin/age"
+require_quiescent = true
+
+[target]
+host = "127.0.0.1"
+port = 55432
+database = "ent3_dev"
+username = "ent3_backup"
+password_file = "/etc/ent3/backup/pgpass"
+```
+
+`expected_filesystem_uuid` and `expected_luks_uuid` are intentionally absent, not guessed or
+replaced with placeholders. Operational validation must reject this template until STOR provisioning
+records both actual UUIDs. The age recipient, OP-05 role/password, mount acceptance (including
+MNT-I04B), and separate operational-backup approval are also outstanding. This template is not
+installable or operational; scheduling and deletion stay disabled and operational backup execution
+remains disabled.
+
+#### Owner administration configuration readiness
+
+Target path: `/home/user/.config/ent3/recovery/admin.toml`; owner `user:user`, mode `0600`.
+The implemented schema requires `socket_path`, `key_id`, and `private_key_file`. The approved values
+for the first two are `/run/ent3-recovery/authority.sock` and `owner-ed25519-dev-01`. The private key
+remains on encrypted owner-controlled removable media and its actual mounted absolute path is not
+yet known. Therefore no complete owner TOML is emitted or installable yet; do not create a partial
+file or substitute a guessed path. Once the owner supplies and verifies the media mount path, the
+complete file can be assembled without changing the custody decision.
+
+### OP-03D-B5 actual protected-key verification evidence (owner-reported)
+
+The owner reports accepting the actual protected key verification with these independent outcomes:
+
+| Check | Owner-reported result |
+|---|---|
+| `KEY_ACCEPTANCE` | **PASS** |
+| `CFG-C06_STORAGE` | **FAIL** |
+| `MNT-I04B` | **NOT_ACCEPTED_BY_THIS_VERIFICATION** |
+
+The owner reports that key metadata, ACLs, authorized service-identity loaders, the recovery and
+manifest public fingerprint pins, backup signer private/public key-pair consistency, and all eight
+unauthorized private-key read-denial checks passed. The verification script was 32,970 bytes with
+SHA-256 `c73a5a5c35ccd416893cb5a6dc8648a12206598b45550382e0759f40b7718775`. These are owner-reported
+execution results; this documentation update did not rerun the privileged verification. Private key
+contents and private-key hashes were not recorded here.
+
+The storage check failed, but its diagnostics were suppressed. The failure cause is unknown and is
+not inferred. Key acceptance does not establish storage acceptance: CFG-C06 storage remains failed,
+MNT-I04B remains unaccepted, and backup execution remains disabled pending independent storage
+investigation and acceptance. No storage, key, configuration, database, or service state was changed
+by this documentation update. `P01-T03` remains **PARTIAL — ACCEPTANCE PENDING**.
