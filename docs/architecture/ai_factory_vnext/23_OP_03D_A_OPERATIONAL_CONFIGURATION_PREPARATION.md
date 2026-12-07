@@ -30,7 +30,7 @@ access evidence.
 | Identity | UID | Primary GID | Runtime supplementary groups | Authorization |
 |---|---:|---:|---|---|
 | `ent3-anchor` | 995 | 982 | 978 (`ent3-anchor-socket`) | Anchor accepts only peer UID 994 |
-| `ent3-recovery` | 994 | 981 | 978 (`ent3-anchor-socket`), 977 (`ent3-recovery-client`) | Recovery validation peers remain an owner-approved explicit list; owner UID 1000 is administrative transition peer only, subject to a signed authorization |
+| `ent3-recovery` | 994 | 981 | 978 (`ent3-anchor-socket`), 977 (`ent3-recovery-client`) | Socket validation is explicitly disabled until a legitimate validation client is approved; owner UID 1000 is an administrative transition peer only, subject to signed authorization |
 | `ent3-backup` | 993 | 980 | 976 (`ent3-backup-authority-socket`) | Signer accepts only UID 993 |
 | `ent3-backup-authority` | 992 | 979 | 976 (`ent3-backup-authority-socket`) | Signer key remains private to signer identity |
 | owner `user` | 1000 | 1000 | 977 (`ent3-recovery-client`) per accepted host registry | Recovery transitions only through the signed authorization flow; not a validation peer |
@@ -49,7 +49,7 @@ ordinary configuration files.
 | Exact path | Format / fields | Approved values and unresolved inputs | Owner:mode; readers/writers | Validation / dependencies |
 |---|---|---|---|---|
 | No anchor config file | CLI arguments: `--ledger-directory`, `--socket`, `--authority-id`, repeatable `--allowed-uid`, `--socket-gid` | Ledger `/var/lib/ent3/recovery-anchor/ledger`; socket `/run/ent3-anchor/anchor.sock`; allowed UID `994`; socket GID `978`; authority ID must equal recovery `authority_id` and remains owner decision | Unit `root:root` 0644; process reads argv; root controls unit | `ent3-generation-anchor --help`; `systemd-analyze verify`; daemon validates ledger and peer UIDs. Requires ledger directory and runtime directory |
-| `/etc/ent3/recovery/service.toml` | TOML strict Pydantic schema; top-level fields `authority_id`, `recovery_key_id`, `recovery_private_key_file`, `state_file`, `owner_default_key_id`, `owner_public_key_files`, `owner_authorization_ledger`, `database`, `anchor_socket`, `authority_socket`, `socket_gid`, `validation_uids`, `transition_peers`; `[database]` fields `host`, `port`, `database`, `username`, `password_file`, `connect_timeout` | Approved: socket paths `/run/ent3-anchor/anchor.sock`, `/run/ent3-recovery/authority.sock`; state `/var/lib/ent3/recovery/state.json`; replay ledger `/var/lib/ent3/recovery/owner-authorizations`; socket GID 977; endpoint `127.0.0.1:55432`; username `ent3_recovery_service`; timeout 5. Authority/key IDs, key paths/material, owner key ID/path, database name, validation peer UID, owner actor ID, and DB password await decisions/provisioning | `root:ent3-recovery` 0640; root + recovery read; root writes | Strict schema/load; daemon path/mode/key/DB/anchor checks; `--help` alone is not schema validation. Requires OP-04 keys, OP-05 DB role/credential, initialized persistent state and anchor |
+| `/etc/ent3/recovery/service.toml` | TOML strict Pydantic schema; top-level fields `authority_id`, `recovery_key_id`, `recovery_private_key_file`, `state_file`, `owner_default_key_id`, `owner_public_key_files`, `owner_authorization_ledger`, `database`, `anchor_socket`, `authority_socket`, `socket_gid`, required `validation_enabled`, required `validation_uids`, `transition_peers`; `[database]` fields `host`, `port`, `database`, `username`, `password_file`, `connect_timeout` | Recommended mode: `validation_enabled = false`, `validation_uids = []`; approved socket paths `/run/ent3-anchor/anchor.sock`, `/run/ent3-recovery/authority.sock`; state `/var/lib/ent3/recovery/state.json`; replay ledger `/var/lib/ent3/recovery/owner-authorizations`; socket GID 977; endpoint `127.0.0.1:55432`; username `ent3_recovery_service`; timeout 5; transition UID 1000. Owner actor ID, authority/key IDs, key paths/material, owner key ID/path, database name, and DB password await approval/provisioning. No validation client UID is approved or provisioned | `root:ent3-recovery` 0640; root + recovery read; root writes | Strict schema/load; config and server constructors independently enforce mode/UID consistency, owner exclusion, uniqueness and peer disjointness. Requires OP-04 keys, OP-05 DB role/credential, initialized persistent state and anchor |
 | `/home/user/.config/ent3/recovery/admin.toml` | TOML exact fields `socket_path`, `key_id`, `private_key_file` | Socket `/run/ent3-recovery/authority.sock`; key ID and private-key custody/path await OP-04 owner decision | `user:user` 0600; UID 1000 reads/writes | Owner CLI strict parser and owner private key permission check; requires recovery socket, pinned owner public key and corresponding private key |
 | `/etc/ent3/backup-authority/service.toml` | TOML exact fields `socket_path`, `private_key_file`, `authorized_uid`, `socket_gid` | Socket `/run/ent3-backup-authority/manifest.sock`; authorized UID 993; GID 976. Private key path fixed as `/etc/ent3/backup-authority/manifest-ed25519-private.pem`; material/key ID await OP-04 | `root:ent3-backup-authority` 0640; root + signer read; root writes | Signer strict loader and private-key owner/mode check; requires OP-04 Ed25519 key ceremony and runtime dir |
 | `/etc/ent3/backup/backup.toml` | TOML strict schema: `[target]` fields `host`, `port`, `database`, `username`, `password_file`; top level `approved_host`, `approved_port`, `approved_database`, `backup_root`, `age_recipient_file`, `signer_socket`, `manifest_public_key_file`, `expected_signer_key_id`, `pg_dump_binary`, `pg_restore_binary`, `psql_binary`, `age_binary`, `require_quiescent` | Endpoint `127.0.0.1:55432`; DB and expected signer key ID unresolved. Login `ent3_backup`; PGPASSFILE `/etc/ent3/backup/pgpass`; backup root `/srv/ent3-backups/postgres`; age recipient `/etc/ent3/backup/age-recipient.txt`; signer socket `/run/ent3-backup-authority/manifest.sock`; public key `/etc/ent3/backup/manifest-ed25519-public.pem`; PG18 paths `/usr/lib/postgresql/18/bin/{pg_dump,pg_restore,psql}`; age `/usr/bin/age`; quiescent `true` | `root:ent3-backup` 0640; root + backup read; root writes | Strict parser and runtime target, utility, encryption recipient, signer pin, credential and destination preflight; requires OP-04 recipient/public key/signer fingerprint and OP-05 DB role/credential |
@@ -99,7 +99,8 @@ owner_authorization_ledger = "/var/lib/ent3/recovery/owner-authorizations"
 anchor_socket = "/run/ent3-anchor/anchor.sock"
 authority_socket = "/run/ent3-recovery/authority.sock"
 socket_gid = 977
-validation_uids = [<owner-approved-non-owner-validation-uid>]
+validation_enabled = false
+validation_uids = []
 transition_peers = [{ uid = 1000, actor_id = "<owner-approved-actor-id>" }]
 
 [database]
@@ -488,3 +489,96 @@ only the public verification key.
 
 `P01-T03` remains **PARTIAL — ACCEPTANCE PENDING**. OP-04C completion does not install configuration,
 provision database roles, activate runtime, perform a backup, or establish restoration acceptance.
+
+## VAL-D01–VAL-D10 implementation and 0.3.0 configuration contract
+
+ENT3 0.3.0 requires both `validation_enabled` (strict boolean) and `validation_uids` (explicit
+list). Disabled mode requires an empty UID list; enabled mode requires a nonempty list of unique,
+nonnegative UIDs disjoint from all transition peers. UID 1000 is prohibited from validation
+authorization. Configuration validation and the Unix server constructor independently enforce the
+same invariants. Missing or contradictory values prevent daemon construction.
+
+When disabled, a `validate` socket request is rejected before peer evaluation, recovery readiness,
+anchor/database checks, or recovery metadata is returned. Owner challenge and signed transition
+operations remain available to configured transition peers. This flag gates only socket validation:
+internal recovery state verification and approval consumption continue to verify anchored signatures,
+expiry and database epoch and fail closed on unavailable evidence.
+
+VAL-D01–D10 reconciliation against the approved meanings:
+
+| ID | Approved requirement | Result |
+|---|---|---|
+| D01 | Required strict `validation_enabled` boolean, with no default | **PASS** — missing and non-boolean values fail configuration validation |
+| D02 | Required UID list consistent with validation mode | **PASS** — enabled requires nonempty; disabled requires empty |
+| D03 | Reject malformed, contradictory, duplicate, and overlapping peer settings | **PASS** — config and server constructors enforce the relevant invariants |
+| D04 | Explicit disabled mode denies every socket validation peer | **PASS** — denied before readiness checks or metadata disclosure |
+| D05 | Preserve internal recovery, anchor, epoch, and consumption safeguards | **PASS** — covered by unit and isolated PostgreSQL tests |
+| D06 | Preserve signed owner transitions and replay protection | **PASS** — both validation modes tested, including replay rejection |
+| D07 | No placeholder validation identities or unauthorized identity reuse | **PASS** — no validation identity is provisioned or authorized |
+| D08 | Separate task authorization; future T04/T05 integration deferred | **PARTIAL** — separation is preserved; P01-T04/T05 integration remains pending |
+| D09 | Comprehensive regression coverage | **PASS** — VAL-04 completed with 258 passed, 0 skipped, 0 failed |
+| D10 | Breaking configuration contract and separate versioned deployment | **PARTIAL** — 0.3.0 source/config contract is versioned; protected deployment remains pending |
+
+The source contract and isolated regression validation are complete; D08 integration and D10
+protected deployment are not complete. No database migration is required.
+
+VAL-C01–C04 acceptance: **PASS**. C01 is covered by independent config/server invariant tests; C02
+by disabled-mode tests proving denial precedes state access and disclosure; C03 by both-mode signed
+transition, invalid-signature, expiry, replay, and unauthorized-peer cases; C04 by internal recovery
+and approval-consumption failure tests proving unavailable evidence returns a blocked/denied result.
+
+No validation client identity is provisioned. The future client and authorization boundary remain
+dependent on P01-T04/P01-T05 architecture and approval. The earlier 0.2.0 example using UID 1001 is
+superseded and did not authorize that identity. Event schema compatibility and historical provenance
+remain unchanged; dependency versions, graph and hashes are unchanged. Existing 0.1.0 and 0.2.0
+protected releases remain untouched. Building and installing 0.3.0 requires separate release
+authorization.
+
+### VAL-04 isolated PostgreSQL integration execution and cleanup evidence
+
+VAL-04R1 reused the accepted Report 27 rootless PostgreSQL 18 procedure. Run token:
+`20261207_78cf2dab`. The container was `ent3-val04r1-20261207-78cf2dab-pg` (ID
+`356e3d72e9dcaf95884381056a3eb60551568cdb3f32c5844a59eb4e6c62f8e9`), using approved image index
+and local image ID `sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`. PostgreSQL
+18.7 (`server_version_num=180007`) reported system identifier `7716571629362364458` and PGDATA
+`/var/lib/postgresql/18/docker`; it was published only on `127.0.0.1:55439`. The run-owned network
+was `ent3-val04r1-20261207-78cf2dab-net` (ID
+`f230fd1a41249bfb62018399b24dcb49c46fb8b8cc4f08bffe6ea0e03aa908ab`) and the ephemeral volume was
+`ent3_val04r1_20261207_78cf2dab_pgdata`.
+
+Before each role, database, ACL, migration, and regression mutation phase, the container ID, image,
+network, named volume, loopback mapping, PGDATA, server version, database target, and system
+identifier were rechecked. Six run-scoped databases (`core`, `recsvc`, `rectrans`, `reccons`, `fresh`,
+and `upgrade`) reached Alembic head `ad4c2b9e6f10`; `upgrade` also passed the intermediate
+`6c2a8b7d4e91` revision. Two empty `ent3_dev` and `ent3_test` sentinels existed only in this isolated
+cluster and were not test connection targets.
+
+Read-only catalog verification found `PUBLIC CONNECT` revoked on every connectable database and the
+effective CONNECT sets limited to the approved role/database matrix. `ent3_recovery_service` had the
+required restricted login flags, no role memberships, no direct recovery-state table writes, and the
+exact seven migration-defined function EXECUTE grants. The two previously failing boundary tests
+passed unchanged. Disabled validation denied peers before readiness or metadata disclosure; enabled
+validation accepted only its configured test UID. Owner-signed transitions succeeded in both modes;
+forged signatures, expiry, replay after authorization consumption, and unauthorized peers were
+rejected in both modes. Internal anchor/database state checks and approval-consumption fail-closed
+behavior remained intact.
+
+The final complete regression result was **258 passed, 0 skipped, 0 failed**. The first VAL-04 run
+exposed an invalid test fixture that retained validation UIDs in disabled mode; the fixture was
+corrected to use an empty list in that mode. One initial consumption concurrency observation timed
+out; the isolated test and module reruns passed, and the final full run passed. No assertion or skip
+condition was weakened. The separate rootless bridge network did not disable external egress, as
+documented in the accepted Report 27 procedure; no test required external services.
+
+Cleanup removed only the run-token container, network, volume, five disposable credentials, and
+run-scoped temporary evidence. Port 55439 had no listener afterward. Post-cleanup inspection
+confirmed the existing container ID `79d2278121d697bbebc6d0b1b76ea2bec081f4b4142454cddc5350b3baf0c85b`,
+its persistent volume `ent3_ent3_pgdata`, image, and loopback port 55432 remained unchanged. No
+persistent PostgreSQL database or role was accessed or modified. No forensic-erasure claim is made
+for temporary credential storage.
+
+Ruff, mypy (34 source files), `uv lock --check`, and `git diff --check` passed after the final source
+review. VAL-04 establishes isolated regression evidence only. Protected 0.3.0 artifact creation and
+installation, configuration installation, service activation, database provisioning, and
+operational backup execution remain separately gated. `P01-T03` remains **PARTIAL — ACCEPTANCE
+PENDING**.

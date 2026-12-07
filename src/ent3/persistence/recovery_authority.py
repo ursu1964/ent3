@@ -150,6 +150,7 @@ class UnixRecoveryAuthorityServer(socketserver.ThreadingUnixStreamServer):
         socket_path: Path,
         authority: RecoveryAuthority,
         *,
+        validation_enabled: bool,
         validation_uids: set[int],
         transition_uids: set[int],
         transition_actors: dict[int, str] | None = None,
@@ -157,8 +158,22 @@ class UnixRecoveryAuthorityServer(socketserver.ThreadingUnixStreamServer):
         socket_mode: int = 0o660,
         socket_gid: int | None = None,
     ) -> None:
-        if not validation_uids or not transition_uids:
-            raise ValueError("explicit validation and transition peer UIDs are required")
+        if type(validation_enabled) is not bool:
+            raise ValueError("validation_enabled must be an explicit boolean")
+        if any(type(uid) is not int or uid < 0 for uid in validation_uids):
+            raise ValueError("validation UIDs must be nonnegative integers")
+        if any(type(uid) is not int or uid < 0 for uid in transition_uids):
+            raise ValueError("transition UIDs must be nonnegative integers")
+        if validation_enabled and not validation_uids:
+            raise ValueError("enabled validation requires explicit peer UIDs")
+        if not validation_enabled and validation_uids:
+            raise ValueError("disabled validation cannot have peer UIDs")
+        if not transition_uids:
+            raise ValueError("at least one transition peer UID is required")
+        if 1000 in validation_uids:
+            raise ValueError("owner UID 1000 cannot be a validation peer")
+        if validation_uids.intersection(transition_uids):
+            raise ValueError("validation and transition peer UIDs must be distinct")
         if socket_mode != 0o660:
             raise ValueError("recovery authority socket mode must be 0660")
         if socket_path.parent.is_symlink() or not socket_path.parent.is_dir():
@@ -189,6 +204,7 @@ class UnixRecoveryAuthorityServer(socketserver.ThreadingUnixStreamServer):
             finally:
                 probe.close()
         self.authority = authority
+        self.validation_enabled = validation_enabled
         self.validation_uids = frozenset(validation_uids)
         self.transition_uids = frozenset(transition_uids)
         self.transition_actors = dict(transition_actors or {})
@@ -265,6 +281,9 @@ class _RecoveryAuthorityHandler(socketserver.BaseRequestHandler):
             if canonical_json(request) != raw:
                 raise RecoveryAuthorityError("authority request is not canonical")
             if request.operation == "validate":
+                # This check intentionally precedes state, anchor, and database evaluation.
+                if not service.validation_enabled:
+                    raise PermissionError("recovery-state socket validation is disabled")
                 if uid not in service.validation_uids:
                     raise PermissionError("peer cannot validate recovery state")
                 if any((request.proposal, request.intent, request.authorization)):

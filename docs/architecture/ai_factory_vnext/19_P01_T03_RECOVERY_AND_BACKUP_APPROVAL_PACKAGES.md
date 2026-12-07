@@ -1104,8 +1104,9 @@ owner_authorization_ledger = "/var/lib/ent3/recovery/owner-authorizations"
 anchor_socket = "/run/ent3-anchor/anchor.sock"
 authority_socket = "/run/ent3-recovery/authority.sock"
 socket_gid = 150 # example only; replace with provisioned numeric recovery-client group ID
-validation_uids = [1001] # example only; replace with approved numeric read-only peer UID(s)
-transition_peers = [{ uid = 1001, actor_id = "owner-operator" }]
+validation_enabled = false
+validation_uids = []
+transition_peers = [{ uid = 1000, actor_id = "<owner-approved-actor-id>" }]
 
 [database]
 host = "127.0.0.1"
@@ -1116,8 +1117,9 @@ password_file = "/etc/ent3/recovery/db-password"
 connect_timeout = 5
 ```
 
-Replace every example identifier and numeric UID/GID before installation. The IDs above are examples,
-not assigned or approved IDs. Admin TOML contains `socket_path`, `key_id`, and `private_key_file`;
+The former illustrative validation UID is superseded. Disabled mode requires
+`validation_enabled = false` and `validation_uids = []`; enabling validation requires a separately
+approved legitimate client identity. Admin TOML contains `socket_path`, `key_id`, and `private_key_file`;
 the admin private key is user-owned mode `0600`. The owner must use a distinct interactive OS
 identity allowed by the transition UID map. Do not copy the owner's private key to the daemon or
 application. The anchor CLI accepts only `--ledger-directory`, `--socket`, `--authority-id`, one or
@@ -1589,3 +1591,36 @@ for any later restore. Preserve the same-NVMe limitation.
 - [PostgreSQL 18 `pg_restore`](https://www.postgresql.org/docs/18/app-pgrestore.html)
 - [PostgreSQL 18 `CREATE ROLE` and `BYPASSRLS`](https://www.postgresql.org/docs/18/sql-createrole.html)
 - [age project usage](https://github.com/FiloSottile/age)
+
+## VAL-04 ENT3 0.3.0 isolated validation-mode regression evidence
+
+The owner authorized VAL-04 isolated PostgreSQL integration testing. Reusing the accepted Report 27
+rootless PostgreSQL 18 procedure, the complete ENT3 0.3.0 suite passed **258 passed, 0 skipped,
+0 failed**. Disabled validation denied peers without state disclosure; enabled validation authorized
+only its configured test peer. Owner-signed transitions worked in both modes, while invalid
+signatures, expiry, replay after authorization consumption, and unauthorized peers were rejected.
+Internal recovery verification and approval-consumption safeguards remained fail-closed. All six
+run-scoped databases reached migration head `ad4c2b9e6f10`; the upgrade-path database also passed
+through `6c2a8b7d4e91`. Effective role and CONNECT boundaries passed with `PUBLIC CONNECT` revoked.
+VAL-D01–D07 and D09 passed: the strict required mode and UID contract, fail-closed peer validation,
+disabled denial, internal recovery safeguards, transition authorization, identity restrictions, and
+comprehensive regression coverage were verified. D08 remains **PARTIAL** pending P01-T04/T05 task
+authorization integration; D10 remains **PARTIAL** because protected 0.3.0 deployment is pending,
+although the breaking configuration contract is versioned in source. VAL-C01–C04 passed: independent
+constructor invariants, denial before readiness/disclosure, both-mode signed-transition attack
+coverage, and fail-closed internal approval/recovery safeguards were covered by unit and isolated
+integration tests.
+
+Run token `20261207_78cf2dab` used the approved image digest
+`sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`, isolated system identifier
+`7716571629362364458`, and loopback port `55439`. The container, network, volume, disposable
+credentials, and temporary evidence were removed; the existing persistent PostgreSQL service,
+volume, and port `55432` were verified unchanged. An early disabled-mode test fixture was corrected
+to use an empty UID list. One initial consumption concurrency observation timed out; isolated
+reruns and the final full suite passed. The rootless bridge did not disable external egress; no test
+required external services. No database migration is required by the validation configuration
+contract, historical event records were untouched, and dependency versions/hashes remain unchanged.
+
+VAL-04 is isolated regression acceptance only. Protected 0.3.0 release operations and service
+activation remain separate approvals. Operational backups remain disabled and `P01-T03` remains
+**PARTIAL — ACCEPTANCE PENDING**.

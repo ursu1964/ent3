@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ent3"
-version = "0.2.0"
+version = "0.3.0"
 description = "ENT3 governed AI task execution platform"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

@@ -6,6 +6,7 @@ import base64
 import os
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -66,7 +67,13 @@ def _clear_database() -> None:
         )
 
 
-def _build_service(tmp_path: Path, *, db_port: int = _PORT, anchor_path: Path | None = None):
+def _build_service(
+    tmp_path: Path,
+    *,
+    db_port: int = _PORT,
+    anchor_path: Path | None = None,
+    validation_enabled: bool = True,
+):
     anchor_dir = tmp_path / "anchor-ledger"
     anchor_dir.mkdir()
     anchor_socket = anchor_path or tmp_path / "anchor.sock"
@@ -126,7 +133,8 @@ def _build_service(tmp_path: Path, *, db_port: int = _PORT, anchor_path: Path | 
         anchor_socket=anchor_socket,
         authority_socket=socket_dir / "authority.sock",
         socket_gid=os.getegid(),
-        validation_uids=[os.getuid() + 1],
+        validation_enabled=validation_enabled,
+        validation_uids=[os.getuid() + 1] if validation_enabled else [],
         transition_peers=[TransitionPeer(uid=os.getuid(), actor_id=actor_id)],
     )
     return config, actor_id, owner_key, owner_private_path
@@ -166,7 +174,8 @@ def _write_daemon_config(path: Path, config: RecoveryDaemonConfig) -> None:
         f'anchor_socket = "{config.anchor_socket}"',
         f'authority_socket = "{config.authority_socket}"',
         f"socket_gid = {config.socket_gid}",
-        f"validation_uids = [{config.validation_uids[0]}]",
+        f"validation_enabled = {str(config.validation_enabled).lower()}",
+        f"validation_uids = [{', '.join(str(uid) for uid in config.validation_uids)}]",
         "",
         "[database]",
         f'host = "{config.database.host}"',
@@ -208,10 +217,15 @@ def _stop_daemon(
     assert daemon._server is None
 
 
+@pytest.mark.parametrize("validation_enabled", [False, True])
 def test_daemon_start_owner_cli_transition_and_safe_shutdown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    validation_enabled: bool,
 ) -> None:
-    config, actor_id, owner_key, owner_private_path = _build_service(tmp_path)
+    config, actor_id, owner_key, owner_private_path = _build_service(
+        tmp_path, validation_enabled=validation_enabled
+    )
     anchor_server, anchor_thread = _start_anchor(config, tmp_path)
     daemon_config_path = tmp_path / "recovery-service.toml"
     _write_daemon_config(daemon_config_path, config)
@@ -258,13 +272,18 @@ def test_daemon_start_owner_cli_transition_and_safe_shutdown(
         _stop_anchor(anchor_server, anchor_thread, config.anchor_socket)
 
 
-def test_unauthorized_peer_and_forged_owner_signature_are_rejected(tmp_path: Path) -> None:
-    config, _actor_id, _owner_key, _owner_private_path = _build_service(tmp_path)
+@pytest.mark.parametrize("validation_enabled", [False, True])
+def test_unauthorized_peer_and_forged_owner_signature_are_rejected(
+    tmp_path: Path, validation_enabled: bool
+) -> None:
+    config, _actor_id, _owner_key, _owner_private_path = _build_service(
+        tmp_path, validation_enabled=validation_enabled
+    )
     anchor_server, anchor_thread = _start_anchor(config, tmp_path)
     denied_config = config.model_copy(
         update={
             "transition_peers": [TransitionPeer(uid=os.getuid() + 10_000, actor_id="other")],
-            "validation_uids": [os.getuid() + 1],
+            "validation_uids": [os.getuid() + 1] if validation_enabled else [],
         }
     )
     daemon = RecoveryAuthorityDaemon(denied_config)
@@ -316,6 +335,113 @@ def test_unauthorized_peer_and_forged_owner_signature_are_rejected(tmp_path: Pat
         )
         assert not forged.ok
         assert daemon._authority.anchor.head().generation == 0
+        _stop_daemon(daemon, stopped, daemon_thread)
+    finally:
+        if daemon._server is not None:
+            daemon._server.close()
+            daemon._engine.dispose()
+        _stop_anchor(anchor_server, anchor_thread, config.anchor_socket)
+
+
+@pytest.mark.parametrize("validation_enabled", [False, True])
+def test_signed_transition_expiry_and_replay_protections_in_both_validation_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validation_enabled: bool
+) -> None:
+    config, _actor_id, owner_key, _owner_private_path = _build_service(
+        tmp_path, validation_enabled=validation_enabled
+    )
+    anchor_server, anchor_thread = _start_anchor(config, tmp_path)
+    daemon = RecoveryAuthorityDaemon(config)
+    try:
+        daemon.start()
+        stopped, daemon_thread = _run_daemon(daemon)
+        intent = OwnerTransitionIntent(
+            transition=RecoveryTransition.PREPARE,
+            epoch_id=uuid4(),
+            backup_id="synthetic-backup:validation-mode-test",
+            lifetime_seconds=600,
+        )
+        expired_challenge_reply = send_recovery_authority_request(
+            config.authority_socket, AuthoritySocketRequest(operation="challenge", intent=intent)
+        )
+        expired_challenge = expired_challenge_reply.challenge
+        assert expired_challenge_reply.ok and expired_challenge is not None
+        expired = OwnerAuthorizationEvidence.from_challenge(expired_challenge, "A" * 86)
+        expired = expired.model_copy(
+            update={
+                "authorized_at": datetime.now(UTC) - timedelta(minutes=3),
+                "expires_at": datetime.now(UTC) - timedelta(minutes=2),
+            }
+        )
+        expired_signature = base64.urlsafe_b64encode(owner_key.sign(expired.signed_payload()))
+        expired = expired.model_copy(
+            update={"signature": expired_signature.rstrip(b"=").decode("ascii")}
+        )
+        expired_reply = send_recovery_authority_request(
+            config.authority_socket,
+            AuthoritySocketRequest(
+                operation="transition",
+                proposal=expired_challenge.proposal,
+                authorization=expired,
+            ),
+        )
+        assert not expired_reply.ok
+        assert daemon._authority.anchor.head().generation == 0
+
+        challenge_reply = send_recovery_authority_request(
+            config.authority_socket, AuthoritySocketRequest(operation="challenge", intent=intent)
+        )
+        challenge = challenge_reply.challenge
+        assert challenge_reply.ok and challenge is not None
+        unsigned = OwnerAuthorizationEvidence.from_challenge(challenge, "A" * 86)
+        signature = base64.urlsafe_b64encode(owner_key.sign(unsigned.signed_payload()))
+        evidence = unsigned.model_copy(update={"signature": signature.rstrip(b"=").decode("ascii")})
+        request = AuthoritySocketRequest(
+            operation="transition", proposal=challenge.proposal, authorization=evidence
+        )
+        anchor = daemon._authority.anchor
+        original_compare_and_advance = anchor.compare_and_advance
+
+        def fail_anchor_publication(_request: object) -> object:
+            raise OSError("synthetic anchor publication failure")
+
+        monkeypatch.setattr(anchor, "compare_and_advance", fail_anchor_publication)
+        first_attempt = send_recovery_authority_request(config.authority_socket, request)
+        assert not first_attempt.ok
+        assert daemon._authority.anchor.head().generation == 0
+        replay_marker = (
+            config.owner_authorization_ledger / f"{challenge.proposal.transition_id}.used"
+        )
+        assert replay_marker.is_file()
+
+        # The state is still eligible for PREPARE; denial now comes from the consumed
+        # authorization ID, not from lifecycle state having advanced after a prior success.
+        monkeypatch.setattr(anchor, "compare_and_advance", original_compare_and_advance)
+        replay = send_recovery_authority_request(config.authority_socket, request)
+        assert not replay.ok
+        assert daemon._authority.anchor.head().generation == 0
+        assert replay_marker.is_file()
+
+        fresh_reply = send_recovery_authority_request(
+            config.authority_socket, AuthoritySocketRequest(operation="challenge", intent=intent)
+        )
+        fresh_challenge = fresh_reply.challenge
+        assert fresh_reply.ok and fresh_challenge is not None
+        fresh_unsigned = OwnerAuthorizationEvidence.from_challenge(fresh_challenge, "A" * 86)
+        fresh_signature = base64.urlsafe_b64encode(owner_key.sign(fresh_unsigned.signed_payload()))
+        fresh_evidence = fresh_unsigned.model_copy(
+            update={"signature": fresh_signature.rstrip(b"=").decode("ascii")}
+        )
+        committed = send_recovery_authority_request(
+            config.authority_socket,
+            AuthoritySocketRequest(
+                operation="transition",
+                proposal=fresh_challenge.proposal,
+                authorization=fresh_evidence,
+            ),
+        )
+        assert committed.ok
+        assert daemon._authority.anchor.head().generation == 1
         _stop_daemon(daemon, stopped, daemon_thread)
     finally:
         if daemon._server is not None:

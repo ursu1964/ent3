@@ -3,15 +3,22 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import struct
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from ent3.persistence.generation_anchor import AdvanceRequest, AnchorHead, GenerationAnchor
+from ent3.persistence.generation_anchor import (
+    AdvanceRequest,
+    AnchorHead,
+    GenerationAnchor,
+    canonical_json,
+)
 from ent3.persistence.recovery import RecoveryTransition
 from ent3.persistence.recovery_authority import (
     AuthoritySocketRequest,
@@ -22,6 +29,7 @@ from ent3.persistence.recovery_authority import (
     RecoveryDocument,
     TransitionProposal,
     UnixRecoveryAuthorityServer,
+    _RecoveryAuthorityHandler,
     require_runtime_authority,
     send_recovery_authority_request,
 )
@@ -212,14 +220,15 @@ def test_transition_requires_valid_owner_signature_bound_to_exact_proposal(tmp_p
     assert authority.anchor.head().generation == 0
 
 
-def test_authority_socket_rejects_transition_from_validation_only_peer(tmp_path: Path) -> None:
+def test_authority_socket_rejects_unlisted_transition_peer(tmp_path: Path) -> None:
     authority = build_authority(tmp_path)
     socket_path = tmp_path / "authority.sock"
     server = UnixRecoveryAuthorityServer(
         socket_path,
         authority,
-        validation_uids={os.getuid()},
-        transition_uids={os.getuid() + 1},
+        validation_enabled=True,
+        validation_uids={2001},
+        transition_uids={2002},
     )
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
@@ -238,6 +247,166 @@ def test_authority_socket_rejects_transition_from_validation_only_peer(tmp_path:
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+def test_disabled_socket_validation_precedes_state_metadata_and_preserves_internal_checks(
+    tmp_path: Path,
+) -> None:
+    authority = build_authority(tmp_path)
+    make_active(authority)
+    database = authority.database
+    assert isinstance(database, SyntheticDatabase)
+    database_checks = 0
+    original_current_epoch = database.current_epoch
+
+    def counted_current_epoch() -> UUID:
+        nonlocal database_checks
+        database_checks += 1
+        return original_current_epoch()
+
+    database.current_epoch = counted_current_epoch  # type: ignore[method-assign]
+    socket_path = tmp_path / "disabled-authority.sock"
+    server = UnixRecoveryAuthorityServer(
+        socket_path,
+        authority,
+        validation_enabled=False,
+        validation_uids=set(),
+        transition_uids={os.getuid()},
+    )
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        reply = send_recovery_authority_request(
+            socket_path, AuthoritySocketRequest(operation="validate")
+        )
+        assert not reply.ok
+        assert reply.allowed is False
+        assert reply.epoch_id is None
+        assert reply.generation is None
+        assert reply.expires_at is None
+        assert reply.error == "PermissionError"
+        assert database_checks == 0
+
+        # Internal consumers continue to perform the anchor/signature/expiry/database checks.
+        assert authority.validate_current_state().epoch_id == EPOCH
+        assert database_checks == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+class _PeerRequest:
+    def __init__(self, *, uid: int, request: AuthoritySocketRequest) -> None:
+        raw = canonical_json(request)
+        self._input = bytearray(struct.pack("!I", len(raw)) + raw)
+        self.output = bytearray()
+        self.uid = uid
+
+    def settimeout(self, _timeout: float) -> None:
+        pass
+
+    def getsockopt(self, _level: int, _option: int, _size: int) -> bytes:
+        return struct.pack("3i", 1, self.uid, 0)
+
+    def recv(self, size: int) -> bytes:
+        chunk = bytes(self._input[:size])
+        del self._input[:size]
+        return chunk
+
+    def sendall(self, value: bytes) -> None:
+        self.output.extend(value)
+
+
+def _invoke_validation_handler(*, uid: int, service: object) -> object:
+    request = _PeerRequest(uid=uid, request=AuthoritySocketRequest(operation="validate"))
+    _RecoveryAuthorityHandler(request, ("local", 0), service)  # type: ignore[arg-type]
+    length = struct.unpack("!I", request.output[:4])[0]
+    from ent3.persistence.recovery_authority import AuthoritySocketReply
+
+    return AuthoritySocketReply.model_validate_json(request.output[4 : 4 + length])
+
+
+@pytest.mark.parametrize("peer_uid", [0, 994, 1000, 65534])
+def test_disabled_validation_denies_every_peer_without_state_disclosure(
+    tmp_path: Path, peer_uid: int
+) -> None:
+    authority = build_authority(tmp_path)
+    make_active(authority)
+    calls = 0
+    original = authority.validate_current_state
+
+    def counted_validation() -> RecoveryDocument:
+        nonlocal calls
+        calls += 1
+        return original()
+
+    authority.validate_current_state = counted_validation  # type: ignore[method-assign]
+    service = SimpleNamespace(
+        validation_enabled=False,
+        validation_uids=frozenset(),
+        authority=authority,
+    )
+    reply = _invoke_validation_handler(uid=peer_uid, service=service)
+    assert not reply.ok
+    assert reply.error == "PermissionError"
+    assert reply.epoch_id is None and reply.generation is None and reply.expires_at is None
+    assert calls == 0
+
+
+def test_enabled_validation_authorizes_only_configured_test_peers(tmp_path: Path) -> None:
+    authority = build_authority(tmp_path)
+    make_active(authority)
+    calls = 0
+    original = authority.validate_current_state
+
+    def counted_validation() -> RecoveryDocument:
+        nonlocal calls
+        calls += 1
+        return original()
+
+    authority.validate_current_state = counted_validation  # type: ignore[method-assign]
+    service = SimpleNamespace(
+        validation_enabled=True,
+        validation_uids=frozenset({2001}),
+        authority=authority,
+    )
+    allowed = _invoke_validation_handler(uid=2001, service=service)
+    assert allowed.ok and allowed.allowed
+    assert allowed.epoch_id == EPOCH and allowed.generation == 2
+    assert calls == 1
+
+    for unauthorized_uid in (1000, 2002, 65534):
+        denied = _invoke_validation_handler(uid=unauthorized_uid, service=service)
+        assert not denied.ok
+        assert denied.error == "PermissionError"
+        assert denied.epoch_id is None and denied.generation is None
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("validation_enabled", "validation_uids", "transition_uids"),
+    [
+        (True, set(), {1000}),
+        (False, {2001}, {1000}),
+        (True, {1000}, {2001}),
+        (True, {2001}, {2001}),
+    ],
+)
+def test_server_constructor_enforces_validation_uid_invariants(
+    tmp_path: Path,
+    validation_enabled: bool,
+    validation_uids: set[int],
+    transition_uids: set[int],
+) -> None:
+    with pytest.raises(ValueError, match="validation"):
+        UnixRecoveryAuthorityServer(
+            tmp_path / "invalid.sock",
+            build_authority(tmp_path),
+            validation_enabled=validation_enabled,
+            validation_uids=validation_uids,
+            transition_uids=transition_uids,
+        )
 
 
 def test_expired_state_fails_closed(tmp_path: Path) -> None:

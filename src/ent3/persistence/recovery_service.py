@@ -22,6 +22,7 @@ from pydantic import (
     StringConstraints,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 from ent3.persistence.config import DatabaseSettings, make_session_factory
@@ -86,7 +87,8 @@ class RecoveryDaemonConfig(BaseModel):
     anchor_socket: Path
     authority_socket: Path
     socket_gid: int = Field(ge=0, strict=True)
-    validation_uids: list[int] = Field(min_length=1)
+    validation_enabled: bool = Field(strict=True)
+    validation_uids: list[int]
     transition_peers: list[TransitionPeer] = Field(min_length=1)
 
     @field_validator("validation_uids")
@@ -95,6 +97,19 @@ class RecoveryDaemonConfig(BaseModel):
         if any(uid < 0 for uid in values) or len(values) != len(set(values)):
             raise ValueError("validation UIDs must be unique nonnegative integers")
         return values
+
+    @model_validator(mode="after")
+    def consistent_peer_configuration(self) -> RecoveryDaemonConfig:
+        if self.validation_enabled != bool(self.validation_uids):
+            raise ValueError("validation_enabled must match whether validation_uids is nonempty")
+        if 1000 in self.validation_uids:
+            raise ValueError("owner UID 1000 cannot be a validation peer")
+        transition_uids = [peer.uid for peer in self.transition_peers]
+        if len(transition_uids) != len(set(transition_uids)):
+            raise ValueError("transition peer UIDs must be unique")
+        if set(transition_uids).intersection(self.validation_uids):
+            raise ValueError("validation and administrative UIDs must be distinct")
+        return self
 
 
 class RecoveryAuthorityDaemon:
@@ -169,6 +184,7 @@ class RecoveryAuthorityDaemon:
         self._server = UnixRecoveryAuthorityServer(
             config.authority_socket,
             self._authority,
+            validation_enabled=config.validation_enabled,
             validation_uids=set(config.validation_uids),
             transition_uids=set(peers),
             transition_actors=peers,
