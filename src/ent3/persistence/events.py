@@ -14,6 +14,7 @@ from ent3.security.audit import SecurityAuditEvent
 from ent3.security.decisions import DecisionOutcome, DenialReason
 from ent3.security.identifiers import CanonicalIdentifier
 from ent3.security.principals import PrincipalKind
+from ent3.version import __version__
 
 MAX_EVENT_BYTES = 65_536
 MAX_EVENT_DEPTH = 8
@@ -310,7 +311,7 @@ def security_audit_to_envelope(event: SecurityAuditEvent) -> EventEnvelope:
         observed_at=event.occurred_at,
         recorded_at=None,
         source="ent3.security",
-        source_version="0.1.0",
+        source_version=__version__,
         tenant_id=event.tenant_id,
         project_id=event.project_id,
         actor_id=event.principal_id,

@@ -18,6 +18,7 @@ from ent3.persistence.events import validate_event
 from ent3.persistence.models import ActionAttempt, Execution, LifecycleEvent, OutboxDelivery, Task
 from ent3.persistence.repositories import IdempotencyConflict, TaskRepository
 from ent3.persistence.uow import UnitOfWork
+from ent3.version import __version__
 
 
 def _settings(prefix: str) -> DatabaseSettings:
@@ -145,6 +146,7 @@ def test_task_event_outbox_commit_and_durable_idempotency() -> None:
             assert event is not None
             validated_event = validate_event(event.envelope)
             assert validated_event.event_type == "task.submitted"
+            assert validated_event.source_version == __version__
             with pytest.raises(ValueError):
                 validate_event({**event.envelope, "event_type": "unregistered.event"})
             deliveries = uow.session.scalars(

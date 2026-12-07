@@ -237,3 +237,64 @@ root-controlled targets. Effective write-denial checks model the configured serv
 supplementary GIDs, and account for ACLs. The checksum failure command changes to the release
 directory before checking relative manifest entries. Shell syntax and documentation whitespace
 checks passed. No sudo command was executed and no privileged state changed.
+
+## OP-03C-R2A — version metadata and producer provenance (2026-12-07)
+
+Starting source baseline: `c678e6ce58f0f145f519f4323460c02c8c477603`. The application version is
+`0.2.0`. `src/ent3/version.py` is the single source used by ENT3 event producers; `pyproject.toml`
+and the root `ent3` package entry in `uv.lock` carry matching `0.2.0` packaging metadata. A unit
+test asserts all three agree. The project keeps a static PEP 621 version because the locked `uv`
+workflow requires a statically resolvable root package version; changing it to setuptools dynamic
+metadata caused `uv lock --check` to consider the lock stale. No dependency or build-system version
+was changed.
+
+The security-audit envelope and task-submission event producers now read `__version__` from the
+shared module. A unit test verifies security-audit envelope provenance, and the PostgreSQL outbox
+integration test now asserts task-submission event provenance. Event schema names, schema versions,
+and validation rules are unchanged. Existing persisted event rows are not rewritten; the new version
+applies only to events emitted by the 0.2.0 source.
+
+Validation on this source tree: all unit and contract tests passed (**200 passed**); Ruff passed;
+mypy passed for 34 source files; `uv lock --check` passed; `git diff --check` passed. The PostgreSQL
+outbox integration file collected **4 tests** without execution. Database integration tests were not
+run because this task prohibited database changes and those tests require a controlled database
+fixture; the earlier accepted isolated regression baseline remains **230 passed, 0 skipped, 0 failed**
+from MNT-I04A-R2 and was not rerun here.
+
+No artifact was built, installed, or activated. The protected 0.1.0 wheel remains at
+`/opt/ent3/releases/0.1.0/ent3-0.1.0-py3-none-any.whl` with SHA-256
+`c778ce6b5d26d6684ab9bdfd251a9590a07c19e416ad5eec0e067c1c79d8bd08`; `/opt/ent3/venv` and the
+release directory remain root-owned and unchanged. The local working tree's unrelated `lib` and
+`python3.12` artifacts remain untouched. Operational backups remain disabled; P01-T03 remains
+**PARTIAL — ACCEPTANCE PENDING**.
+
+## OP-03C-R2B — isolated PostgreSQL regression validation (2026-12-07)
+
+Validation used the current 0.2.0 source at approved baseline `c678e6ce58f0f145f519f4323460c02c8c477603` plus the authorized R2A changes. Pytest collected **232 tests**, two more than the accepted MNT-I04A-R2 inventory of 230: the new `tests/unit/test_version.py` adds two metadata/producer-version consistency tests. The outbox producer assertion was added to an existing integration test and adds no test case. The final complete run passed **232 passed, 0 skipped, 0 failed** in 17.14 seconds. The earlier 230/0/0 result remains historical evidence and was not rewritten.
+
+The run followed the accepted MNT-I04A-R2 disposable-cluster procedure, with approved PostgreSQL image digest `sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328` (`linux/amd64`), rootless Docker, loopback-only host port `127.0.0.1:55439`, fresh run-owned volume/network/container, and run token `20261207-4e6172a2`. The isolated server was PostgreSQL 18.7 (`server_version_num=180007`), PGDATA `/var/lib/postgresql/18/docker`, system identifier `7716354247217803307`. Each migration and database-mutating test phase checked the container ID, image, port, PGDATA, and system identifier. Six run-only databases reached migration head `ad4c2b9e6f10`; the upgrade database successfully migrated from `6c2a8b7d4e91` through head. Empty `ent3_dev` and `ent3_test` sentinels existed only inside this separate cluster. Public CONNECT was false throughout, and the final effective CONNECT matrix denied all test roles access to both sentinels and the migration-only databases.
+
+The cluster used a separate rootless Docker bridge with PostgreSQL published only on loopback. The bridge was not configured as internal/no-egress because this rootless Docker setup does not support the required published host port on an internal network; the regression tests did not require external services.
+
+Preliminary setup corrections stayed inside the disposable cluster. The initial core migration hit the PostgreSQL 18 image's default lack of `CREATE` on schema `public` for Alembic's version table; `CREATE` was granted to `ent3_migrator` only in the six run databases during migration and revoked afterward. A preliminary transition run showed the non-superuser bootstrap fixture could not observe lock waits because `pg_read_all_stats` membership had `INHERIT FALSE`; the membership was corrected to `INHERIT TRUE` only in the isolated cluster. After an interrupted test left its temporary trigger function behind, only the run-owned transition database was recreated with zero active sessions and migrated again. The clean transition rerun passed **3/3**. No assertion, skip, production source, or existing database was changed to address these setup findings.
+
+Targeted final results were boundary **6/6**, recovery service **5/5**, recovery transitions **3/3**, recovery consumption **11/11**, and outbox **4/4**; both new version unit tests passed. The full suite then passed **232/0/0**. In the isolated core database, read-only inspection found two emitted `task.submitted` lifecycle events, both with `source_version=0.2.0`. The security-audit envelope unit test also verified the current shared producer version. No migration or test rewrites historical event provenance: every database write in this run was confined to the newly initialized disposable cluster, and existing PostgreSQL database contents were not queried or modified.
+
+Ruff passed; mypy passed with no issues in 34 source files; `uv lock --check` passed; `git diff --check` passed. A parsed comparison of HEAD's `uv.lock` with the working copy, normalizing only the root `ent3` version, was identical: all dependency versions, graph edges, sources, and hashes are unchanged. Static `pyproject.toml` version metadata remains `0.2.0`, consistent with `src/ent3/version.py` and the lock root package.
+
+The run-owned container (`5779fb1cff6ac5f17df27cb6b98fe503621ec98bc2486d56b94759064dd9bc6e`), volume, network, temporary credentials, SQL, and logs were removed. The run container PID `1079448`, PGDATA, and system identifier were checked before stopping. Port 55439 is free. Existing `ent3-postgres-1` remained running with ID `79d2278121d697bbebc6d0b1b76ea2bec081f4b4142454cddc5350b3baf0c85b`, loopback port 55432, and existing volume `ent3_ent3_pgdata`; only container and volume metadata were inspected. No existing database contents or role catalog were queried. The approved installed 0.1.0 release and environment remain unchanged; no artifact was built or installed. Operational backups remain disabled, and P01-T03 remains **PARTIAL — ACCEPTANCE PENDING**.
+
+### Proposed R2B Git checkpoint
+
+The exact eight-file checkpoint inventory is:
+
+1. `docs/architecture/ai_factory_vnext/21_OP_03C_A_ARTIFACT_PREPARATION_REPORT.md`
+2. `pyproject.toml`
+3. `src/ent3/persistence/events.py`
+4. `src/ent3/persistence/repositories.py`
+5. `src/ent3/version.py`
+6. `tests/integration/persistence/test_postgres_outbox.py`
+7. `tests/unit/test_version.py`
+8. `uv.lock`
+
+Proposed commit message: `feat: release ENT3 0.2.0 metadata and event provenance`. No files were staged or committed. Unrelated untracked `lib` and `python3.12` remain excluded and untouched.

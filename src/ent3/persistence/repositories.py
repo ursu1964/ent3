@@ -34,6 +34,7 @@ from ent3.persistence.models import (
     SecurityAuditEvent as SecurityAuditRow,
 )
 from ent3.security.audit import SecurityAuditEvent, serialize_security_audit_event
+from ent3.version import __version__
 
 
 class IdempotencyConflict(ValueError):
@@ -298,7 +299,7 @@ class TaskRepository:
             occurred_at=now,
             observed_at=now,
             source="ent3.persistence",
-            source_version="0.1.0",
+            source_version=__version__,
             tenant_id=str(self._context.tenant_id),
             project_id=str(self._context.project_id),
             actor_id=submitter_id,
