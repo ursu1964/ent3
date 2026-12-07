@@ -871,8 +871,21 @@ SHA-256 `c73a5a5c35ccd416893cb5a6dc8648a12206598b45550382e0759f40b7718775`. Thes
 execution results; this documentation update did not rerun the privileged verification. Private key
 contents and private-key hashes were not recorded here.
 
-The storage check failed, but its diagnostics were suppressed. The failure cause is unknown and is
-not inferred. Key acceptance does not establish storage acceptance: CFG-C06 storage remains failed,
-MNT-I04B remains unaccepted, and backup execution remains disabled pending independent storage
-investigation and acceptance. No storage, key, configuration, database, or service state was changed
-by this documentation update. `P01-T03` remains **PARTIAL — ACCEPTANCE PENDING**.
+The storage check failed, but its diagnostics were suppressed; its original failure cause is
+unknown and is not inferred. A subsequent owner-approved CFG-C06-D1–D4 correction changed only the
+mode of the unmounted `/srv/ent3-backups` directory to `0000`; the observed unmounted-directory
+mode discrepancy is resolved. This does not establish that the encrypted volume is mounted or
+accepted. STOR-07–12 remain deferred, MNT-I04B remains pending, and operational backups remain
+disabled. The owner-reported correction evidence is recorded below. No storage, key, configuration,
+database, or service state was changed by this documentation update. `P01-T03` remains
+**PARTIAL — ACCEPTANCE PENDING**.
+
+### CFG-C06-D1–D4 unmounted-directory correction (owner-reported)
+
+The owner reports accepting CFG-C06-D1–D4 and STOR-C01–C04 and completing the guarded owner-run
+correction. Preflight and post-change checks passed. The unmounted mountpoint is now `root:root`
+mode `0000`, inode `33425835`. The underlying `postgres` directory remains `993:980` mode `0700`,
+inode `33425836`, with its checked metadata unchanged. Effective UID 993 traversal, listing, write
+access, and `postgres` child-stat checks were denied. The correction addressed only unmounted
+mountpoint protection; it does not accept a mounted volume, MNT-I04B, operational backups, or
+STOR-07–12. `P01-T03` remains **PARTIAL — ACCEPTANCE PENDING**.

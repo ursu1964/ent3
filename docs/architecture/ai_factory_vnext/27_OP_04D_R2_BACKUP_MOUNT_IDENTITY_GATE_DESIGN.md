@@ -561,3 +561,69 @@ This checkpoint records local source and test acceptance only. It does not accep
 encrypted volume, systemd deployment, installed artifact rebuild/replacement, live backup, retention
 operation, restoration, or production service activation. Operational backup execution remains
 disabled. P01-T03 remains **PARTIAL — ACCEPTANCE PENDING**.
+
+## 16. CFG-C06-D1–D4 unmounted backup-directory protection acceptance
+
+The owner accepted the read-only diagnosis and CFG-C06-D1–D4 correction. The encrypted backup
+volume is absent because STOR-07–12 remain deliberately deferred. This correction protected only
+the underlying unmounted mountpoint directory; it did not create, mount, encrypt, format, or otherwise
+modify a storage device. The owner reports that all guarded preflight and post-change checks passed.
+
+### Diagnosis and correction
+
+Before correction, exact mountpoint queries found no mount at `/srv/ent3-backups` or below it. The
+path resolved to the root ext4 filesystem on `/dev/nvme1n1p2` (UUID
+`df6ec83a-7095-4103-af63-f3d285ab19df`, PARTUUID
+`e8764fa9-43a5-41b7-8b10-fd09e6a2f081`), confirmed by the approved primary NVMe partition
+identifier. There were no path symlinks, named ACL entries, or unexpected contents: the directory
+contained only the empty `postgres` child. The unmounted mountpoint was `root:root 0755`, contrary
+to the required `root:root 000`; the child was `993:980 0700`. Because the parent was traversable,
+the backup identity could reach its owned child on the root filesystem. The observed mismatch was
+the unmounted mountpoint mode. No inference is made about which assertion produced the earlier
+suppressed CFG-C06 verifier diagnostic.
+
+The accepted correction changed only `/srv/ent3-backups` to mode `0000`, using its verified open
+directory descriptor. Owner-reported post-change metadata:
+
+| Path | Owner:group | Mode | Inode | Result |
+|---|---:|---:|---:|---|
+| `/srv/ent3-backups` (unmounted mountpoint) | `root:root` | `0000` | `33425835` | Required unmounted protection verified |
+| `/srv/ent3-backups/postgres` (underlying directory) | `993:980` | `0700` | `33425836` | Metadata checked unchanged |
+
+The owner reports that exact mount absence, root filesystem identity, path type, ownership, ACL,
+complete contents inventory, descriptor device/inode binding, process-idle checks, and post-change
+metadata checks passed. The owner also reports effective UID 993 traversal, listing, and write
+access denial at the mountpoint and `stat`/write denial for its `postgres` child. `stat()` on the
+mode-`000` mountpoint itself may succeed; the access checks correctly test operations requiring
+traversal or access within it. No probe file creation was used. The only authorized mutation was
+`os.fchmod(target_fd, 0)`.
+
+### STOR-C01–C04 corrections and evidence
+
+| Finding | Applied control | Evidence/status |
+|---|---|---|
+| STOR-C01 | Test effective traversal, listing, and write denial on the mountpoint; test effective write denial and child `stat` denial. Do not require `stat(mountpoint)` itself to fail. | Owner reports all access checks passed. |
+| STOR-C02 | Compare both held directory descriptors against preflight device/inode and metadata snapshots; recheck mountpoint descriptor owner, group, and mode immediately before `fchmod`. | Owner reports preflight and post-change descriptor checks passed. |
+| STOR-C03 | Check for a running backup process before the operation and immediately before the mode change; document descriptor and privilege limitations. | Owner reports process checks passed. This check is a point-in-time observation and cannot prevent a later launch. |
+| STOR-C04 | Remove `O_CREAT` probes; rely on non-mutating effective-access checks, denied listing, and denied child `stat`. | The operation changes no test files; the sole filesystem mutation is the mountpoint `fchmod`. |
+
+Synthetic unprivileged tests using disposable directories passed: mountpoint `stat` succeeded while
+effective traversal/read/write and listing were denied; child effective write access and child `stat`
+were denied through the protected parent; no probe files were created and synthetic contents stayed
+unchanged. Descriptor/device/inode replacement tests detected substitution of both the mountpoint
+and its child. These synthetic tests did not access the real storage path or execute privileged
+commands.
+
+### Acceptance boundary and limitations
+
+The unmounted-directory protection correction is accepted. It does not constitute mount identity or
+mounted-volume acceptance: the encrypted volume remains absent pending STOR-07–12, and **MNT-I04B
+remains pending/not accepted**. Operational backup execution remains disabled.
+
+Changing directory permissions does not revoke access through descriptors opened before the change.
+The point-in-time process check cannot prevent a concurrent launch after its final check, and
+privileged processes can bypass discretionary permissions. Preserve the disabled backup state and
+avoid concurrent service activation during any future related operation. A future mounted-volume
+acceptance must independently verify mapper/LUKS/filesystem identity, device identity, mount options,
+mounted ownership and permissions, and systemd protection. No storage or database operation was
+performed during this documentation update. `P01-T03` remains **PARTIAL — ACCEPTANCE PENDING**.
