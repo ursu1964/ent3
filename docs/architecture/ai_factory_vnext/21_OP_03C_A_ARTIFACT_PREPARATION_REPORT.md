@@ -298,3 +298,154 @@ The exact eight-file checkpoint inventory is:
 8. `uv.lock`
 
 Proposed commit message: `feat: release ENT3 0.2.0 metadata and event provenance`. No files were staged or committed. Unrelated untracked `lib` and `python3.12` remain excluded and untouched.
+
+## OP-03C-R2C — reproducible 0.2.0 artifact build (2026-12-07)
+
+The owner accepted byte-for-byte reproducibility. Two unprivileged offline builds were made from
+separate `git archive` extractions of approved commit
+`e62c84e2ac22b74f6a5df96660f1db52e16032f2`, using CPython 3.12.3, uv 0.12.0, setuptools 84.2.1,
+the committed locked dependency inputs, and
+`SOURCE_DATE_EPOCH=1796605234 TZ=UTC LC_ALL=C PYTHONHASHSEED=0`. Both 96,542-byte wheels have
+SHA-256 `570bda900ea809a610439d0e82474c5cd6901b6b97691e03109bd05f61a72253`. Archive member bytes,
+ordering, metadata and timestamps were identical. Both candidate wheels remain at their separate
+build paths under `/tmp/ent3-op03c-r2c-20261207/build-{1,2}/dist/`.
+
+The full runtime and build-only dependency inventory, filenames, versions, sizes and lock hashes are
+recorded in `/tmp/ent3-op03c-r2c-20261207/ARTIFACT_INVENTORY.md`. The active Linux CPython 3.12
+runtime set is 14 wheels; the source wheelhouse also contains the separately locked setuptools
+build wheel. Runtime requirements SHA-256 is
+`92a1d88367abcc1a6c4e72816e8b1ed6cfd48331bd4db3f19d00119e73a4c8dc`; build requirements SHA-256
+is `4c93afc69adc353f57e47e6ce48d752547f31945d8a977dd27b14fc5739be4d6`; wheel inventory SHA-256
+is `581e8d23569dab535436a68114db1b083bde4a071c06fae606fc03d8e1329b10`. These local digests are
+checked against the accepted inventory and committed lock hashes; they are not publisher signatures.
+
+Disposable offline installation, dependency consistency, isolated import location, version/provenance
+and five `--help` checks passed. The R2C acceptance remains artifact-preparation evidence only; no
+protected artifact was installed. Operational backup execution remains disabled by the committed
+fail-closed implementation guard.
+
+## OP-03C-R2D — protected staging and installation preparation (2026-12-07)
+
+The approved candidate is build 1 at
+`/tmp/ent3-op03c-r2c-20261207/build-1/dist/ent3-0.2.0-py3-none-any.whl`, size 96,542 bytes,
+SHA-256 `570bda900ea809a610439d0e82474c5cd6901b6b97691e03109bd05f61a72253`. Build 2 remains
+preserved for comparison with the same digest. The standard release build record retains the
+approved commit-derived `SOURCE_DATE_EPOCH=1796605234` and UTC/locale/hash-seed controls.
+
+Owner-readable, unprivileged-prepared R2D files are available for review:
+
+| File | Path | Size | Mode | SHA-256 |
+|---|---|---:|---:|---|
+| Root-controlled stage wrapper | `/tmp/ent3-stage-release-0.2.0.sh` | 2,094 bytes | 0600 | `73a7ce2387ad2d513b5ff3010cff8f075c744f67e52685c01e43cacb9e0fbc23` |
+| Descriptor-copy helper | `/tmp/ent3-release-copy-0.2.0.py` | 23,082 bytes | 0600 | `d1fb6c9741e0c9e7bad4885d0a17df02201219e32880e828499b3326eb126549` |
+| Offline versioned installer | `/tmp/ent3-install-release-0.2.0.sh` | 8,443 bytes | 0600 | `487e9d52d8f5174cb56ced790a0b4cb2bebbb415988e42eee815c1865e8a13a3` |
+
+The two Bash scripts pass `bash -n`; the helper passes Python AST parsing. Its isolated unprivileged
+self-test passed eight positive/negative checks: descriptor copy and digest, no-overwrite, symlink
+input rejection, traversal rejection, digest mismatch and partial-file cleanup, symlink-parent
+rejection, base ACL acceptance, and named ACL rejection. An assembled temporary release passed
+checksum-manifest verification for all 22 staged payload files; a modified wheel was rejected by the
+same manifest. No privileged staging or installation test was run.
+
+R2D-R1 replaces root pathname copying from user-writable `/tmp` with a root-controlled Python helper
+using `openat`-style directory descriptors, `O_NOFOLLOW`, regular-file checks, `O_EXCL` destination
+creation and streaming SHA-256 verification. It stages the approved wheel, runtime and build
+requirements, all runtime/build wheels, `uv.lock`, wheel inventory, full artifact inventory, fixed
+source commit marker and a pinned `SHA256SUMS` manifest. The helper validates protected parent
+ownership/modes/ACLs and staged file ownership/modes/hashes. The installer verifies the complete
+staged tree and ACLs before using a trusted release working directory and isolated Python commands.
+It verifies the system interpreter path and venv symlink targets before pip uses the venv. Any partial
+release or venv remains for inspection; no script overwrites or cleans versioned state.
+
+The scripts and helper have not been executed with privilege. They do not change `/opt/ent3/venv`,
+`/opt/ent3/releases/0.1.0`, service units, activation links, databases or storage. Effective service
+identity checks are prepared using `/usr/bin/setpriv` with explicit UIDs, GIDs and supplementary
+groups; no `sudo -G` identity simulation is used.
+
+R2D-R1 adds a root-controlled, no-replace transfer plan for the scripts/helper: unprivileged `cat`
+streams bytes to `sudo tee` in the protected tools directory; root verifies each independently
+pinned digest, then publishes each with `ln -T` so an existing final name cannot be overwritten.
+The staging and installer wrappers verify the protected helper digest before execution. Protected
+parents and staged files require base ACLs only, exact root ownership and exact modes. The installer
+checks root-controlled interpreter path ownership, modes and ACLs before running Python, then checks
+the created venv interpreter links resolve only to `/usr/bin/python3.12` (or remain inside the venv).
+
+R2D-R1 provenance pins: manifest SHA-256
+`049f2527e4fd783d1567c567f89eb79682686a4e2f38b50969057b4586ef1510`; `uv.lock` SHA-256
+`7ae59fa1e28f66e29ce29dc34def2666245d8ddf1cfa6fbd69eb1664aba7acbd`; artifact inventory SHA-256
+`39b027dad8742c6c38dd5457b62022359f1dd3378a2f46330f0af4f06c799803`; source marker SHA-256
+`15c1e222481126fd24f60f1bbf9233ab82b70aa6f34c4368661dd03269f979fc`. The manifest covers the
+application wheel, lock and requirements files, inventory, source marker and all 15 runtime/build
+wheels. Its own digest is pinned independently in the root helper and installer.
+
+The verified setpriv invocation model is `/usr/bin/setpriv --reuid=UID --regid=GID --groups=GIDS
+--no-new-privs --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- COMMAND`. The intended
+identity tuples are anchor `995:982` groups `978`; recovery `994:981` groups `978,977`; backup
+`993:980` group `976`; backup authority `992:979` group `976`; and owner recovery-admin `1000:1000`
+group `977`. The host setpriv help confirms these options; identity-switched commands remain
+unexecuted pending the owner's privileged execution.
+
+Proposed versioned destinations are `/opt/ent3/releases/0.2.0` and
+`/opt/ent3/releases/0.2.0/venv`. Protected script transfer, staging and installation commands, plus
+effective identity checks, are provided in the OP-03C-R2D review response. They have not been
+executed. Post-install review must check all five `--help` commands: generation anchor as
+`ent3-anchor` with GID 978 supplementary; recovery authority as `ent3-recovery` with GIDs 978,977;
+recovery admin as owner UID 1000 with GID 977; backup authority as `ent3-backup-authority` with GID
+976; and backup as `ent3-backup` with GID 976. All four service identities must also fail effective
+write checks against the new release and venv. These checks do not activate any service.
+
+Rollback remains non-destructive: retain the existing 0.1.0 release and `/opt/ent3/venv`; do not
+switch units or symlinks in this preparation. Any later activation requires separate approval. If
+that activation is authorized and fails, revert the separately reviewed service configuration to
+its recorded 0.1.0 executable paths; do not remove either release automatically. No privileged
+staging or installation was performed. P01-T03 remains **PARTIAL — ACCEPTANCE PENDING**.
+
+### OP-03C-R2D-R2 — unprivileged source export and negative-test correction (2026-12-07)
+
+REL-C08 and REL-C09 are resolved in the preparation artifacts below. This addendum supersedes the R2D-R1 helper mechanism and the earlier self-test count for review of the corrected procedures; the historical R2D-R1 results remain recorded as historical results.
+
+The root staging helper no longer opens any artifact source under `/tmp`. It starts the separately reviewed exporter through `/usr/bin/setpriv`, explicitly switching to UID:GID `1000:1000`, clearing supplementary groups, dropping capabilities and setting `NoNewPrivileges`. The exporter opens the approved source tree and files by directory descriptors with `O_NOFOLLOW`; it requires regular files, checks each pinned size and SHA-256, and writes a framed stream. The root receiver accepts only the 23 independently pinned files, checks each declared size before creating the destination, enforces the 20,000,000-byte aggregate ceiling and transfer timeout, streams SHA-256 verification into root-controlled `O_EXCL|O_NOFOLLOW` destinations, rejects truncated/oversized/trailing data and nonzero exporter exit, and removes only an incomplete current file. A failed stage leaves the versioned partial release for inspection; the procedure never overwrites or cleans that release automatically. The approved application wheel remains pinned to SHA-256 `570bda900ea809a610439d0e82474c5cd6901b6b97691e03109bd05f61a72253`.
+
+| Review artifact | Path | Size | Mode | SHA-256 |
+|---|---|---:|---:|---|
+| Sanitized staging wrapper | `/tmp/ent3-stage-release-0.2.0.sh` | 2,094 bytes | 0600 | `d099cc4facfc477d6b8d579a0c0d6bb1c0846f04dea58d018dcf63028f8aa89c` |
+| Root descriptor receiver/verifier | `/tmp/ent3-release-copy-0.2.0.py` | 29,684 bytes | 0600 | `d11c81c2f652aa00df153b9efb0ddf853ecae7b02ce191bcefc7b48fb425240a` |
+| Unprivileged source exporter | `/tmp/ent3-export-release-0.2.0.py` | 7,693 bytes | 0600 | `d8033517bf37615edcfc41723ba45244b8f8ceaf372aadbec2a6fbf25c44f53f` |
+| Offline versioned installer | `/tmp/ent3-install-release-0.2.0.sh` | 8,443 bytes | 0600 | `bcd213af5d3ee634ac1ad0fe39ad1942c6678a62ef9509df1f6fa7d90823478f` |
+
+The wrapper and installer pin the corrected root-helper SHA-256. The exporter is not a privileged input: it runs only as UID 1000 and its output is treated as untrusted until the root receiver verifies the pinned framing, per-file sizes and digests. The SHA256 manifest, source commit, `uv.lock`, artifact inventory, requirements, application wheel, runtime wheels and build wheel are included in the 23-file stream. The root receiver independently pins their values; the wheel remains independently pinned to the approved digest above.
+
+Validation performed without sudo or privileged staging:
+
+- `bash -n` passed for both shell scripts (exit 0).
+- Python AST parsing passed for the receiver and exporter.
+- The corrected receiver self-test passed 13 isolated checks: valid bounded copy/digest, no-overwrite, oversized frame rejection, truncated payload rejection and partial cleanup, incorrect digest rejection and partial cleanup, trailing data rejection, truncated header rejection, detection of unexpected success, symlink rejection, path traversal rejection, symlink-parent traversal rejection, base ACL acceptance and named ACL rejection. Each negative case uses an exception-assertion helper with `try/except/else`; unexpected success raises an assertion and cannot be mistaken for the expected rejection.
+- Unprivileged end-to-end exporter/receiver stream integration passed for all 23 files and 17,905,987 bytes. Every received file matched its pinned size and SHA-256; exporter exit status was 0. The integration wrote only to a disposable temporary directory.
+- The final helper digest pinned by both shell scripts matches the receiver file. The approved application wheel digest remains unchanged.
+- `git diff --check` passed. ShellCheck is not installed. No privileged command, staging, installation, service activation, database operation or storage operation was performed.
+
+Manual review/execution sequence remains gated and has not been run: first transfer the three protected tools into a new root-owned `/root/ent3-release-tools` directory with no-overwrite temporary-file handling and verify their listed hashes; leave the exporter at its fixed UID-1000-readable `/tmp` path; then execute the stage wrapper under a sanitized root environment; only after reviewing the completed staged inventory may the separate offline installer be run. Any failure leaves the existing 0.1.0 release and shared `/opt/ent3/venv` untouched. Operational backup execution remains disabled. P01-T03 remains **PARTIAL — ACCEPTANCE PENDING**.
+
+### OP-03C-R2D-R3 / OP-03C-R2F — ACL correction and final verification preparation (2026-12-07)
+
+REL-C12 corrected the ACL parser to compare normalized tuple records. Direct isolated `verify_no_named_acl()` checks now accept a base ACL and reject named, mask, and default ACL entries. The receiver self-test passed 17 checks. The corrected helper SHA-256 is `37ba49ea1395e68cadeeb437f3f21409b30bd035402aeed0edd98e091b820b81` (30,579 bytes); the dependent staging wrapper is `56f980b2b18d64d2d39ecd63c11d10e644b34537e5a28b349abe1f12d823291d` (2,094 bytes), and the installer is `59af1b00710c9d94401941924ebadab8ffbd62beabc6b72aae5f8ed12a8eb984` (8,443 bytes). The unprivileged transfer script is 9,633 bytes with SHA-256 `4cabf933e09c16c4f2fad435d023c35bc3fe4649e5f69b203d6181d4d5a391a8`. All dependent pins were checked. The accepted 0.2.0 wheel remains SHA-256 `570bda900ea809a610439d0e82474c5cd6901b6b97691e03109bd05f61a72253`.
+
+The owner reports that protected staging and offline installation completed successfully at `/opt/ent3/releases/0.2.0` and `/opt/ent3/releases/0.2.0/venv`. This is owner-reported completion, not independently observed verification evidence. OP-03C-R2F verification remains pending until the owner records read-only evidence for: (1) release and venv ownership, modes, exact base ACLs, symlink targets, and all artifact digests; (2) installed ENT3 and dependency versions plus `pip check` and isolated import location; (3) effective write denial for anchor `995:982` groups `978`, recovery `994:981` groups `978,977`, backup `993:980` group `976`, and backup authority `992:979` group `976`; (4) all five CLI `--help` checks under their intended identities, including recovery-admin as owner UID 1000 with supplementary GID 977; (5) continued 0.1.0 release wheel/version and shared `/opt/ent3/venv` metadata; (6) protected rollback-tool inventory; and (7) unchanged systemd unit states, activation symlinks, and backup scheduling. The exact owner-run read-only procedure is provided in the OP-03C-R2F response. Do not treat the reported installation as complete OP-03C-R2F acceptance until those outputs are reviewed.
+
+No privileged verification was performed for this addendum. No unit was installed, loaded, enabled, or started here; no database or backup operation was performed. Operational backup execution remains disabled and P01-T03 remains **PARTIAL — ACCEPTANCE PENDING**.
+
+## OP-03C-R2F — owner-reported final operational verification and acceptance (2026-12-07)
+
+The owner reports that consolidated read-only operational verification completed successfully. OP-03C-R2A through OP-03C-R2F are recorded **COMPLETE** for the 0.2.0 release preparation and protected installation work. This final evidence supersedes the earlier R2F-pending statements above. The full verifier reviewed for execution was `/tmp/ent3-op03c-r2f-verify.sh`, SHA-256 `f91a20195247115101b0041882884721b9492d345110ac7fad1527ae0e90dee7`.
+
+The approved 96,542-byte application wheel `ent3-0.2.0-py3-none-any.whl` has SHA-256 `570bda900ea809a610439d0e82474c5cd6901b6b97691e03109bd05f61a72253` and source commit `e62c84e2ac22b74f6a5df96660f1db52e16032f2`. Its two independent unprivileged offline builds from that committed source were byte-for-byte reproducible, using commit-derived `SOURCE_DATE_EPOCH=1796605234`, UTC, `LC_ALL=C`, and `PYTHONHASHSEED=0`. The accepted source provenance, locked dependency inventory, wheel hashes, metadata and archive comparisons remain recorded in R2C above. The accepted full regression result is **232 passed, 0 skipped, 0 failed**; it is the R2B result and was not rerun for this report update.
+
+Protected staging and offline installation were verified at `/opt/ent3/releases/0.2.0` and `/opt/ent3/releases/0.2.0/venv`. The owner reports successful checks of the installed distribution inventory and approved dependency versions, including pip; dependency consistency; release and artifact ownership, modes, ACLs and hashes; exact interpreter symlink targets and protected interpreter paths; and absence of special file types in the release tree. REL-C01–REL-C12 installation findings are recorded resolved, including bounded unprivileged artifact transfer, protected no-overwrite publication, digest/size validation, ACL validation and offline hash-locked installation.
+
+The owner reports that all four intended service identities passed effective release-tree write-denial checks with their approved supplementary groups, and all five CLI `--help` checks passed under their intended identities. Owner UID 1000 was checked using `setpriv --init-groups`; the initialized supplementary group inventory matched account data after excluding primary GID 1000 and included required GID 977. VER-C01–VER-C07 verification corrections are recorded resolved, covering exact distribution inventory, interpreter symlink and ancestor validation, special-file rejection, owner group initialization, shell isolation, rollback path/hash verification, and successful unfiltered systemd queries with internal ENT3-name matching.
+
+The owner reports that the REL-C12 protected tools and rollback copies passed their pinned digest, size, ownership, mode and ACL checks. The rollback directory checked was `/root/ent3-release-tools-rollback-r2d-r2`. The final systemd and activation-link checks found no ENT3 service activation; no service was activated by this work. Release activation remains **DEFERRED**. Operational backup execution remains **DISABLED**.
+
+The 0.1.0 wheel and existing shared `/opt/ent3/venv` were checked for continued presence and expected version/functionality. Byte-for-byte preservation of the 0.1.0 environment is **not established**, because no complete pre-upgrade environment inventory was available. This limitation remains explicit; no claim of byte-for-byte environment preservation is made.
+
+This acceptance entry records owner-provided consolidated verification evidence; no privileged verification command was executed as part of this documentation update. No database, service, backup, or storage operation was performed. P01-T03 remains **PARTIAL — ACCEPTANCE PENDING**.
