@@ -627,3 +627,31 @@ avoid concurrent service activation during any future related operation. A futur
 acceptance must independently verify mapper/LUKS/filesystem identity, device identity, mount options,
 mounted ownership and permissions, and systemd protection. No storage or database operation was
 performed during this documentation update. `P01-T03` remains **PARTIAL — ACCEPTANCE PENDING**.
+
+## OP-05D2 pre-migration backup and restoration gate (accepted design)
+
+The accepted OP-05D2 design requires a separately authorized encrypted pre-migration backup and a
+successful isolated restoration **before any permanent database role, ACL, or HBA change**. The
+one-off backup is to use the existing protected bootstrap path after confirming it can produce a
+complete backup; it does not depend on premature provisioning of the permanent `ent3_backup` role.
+Operational backup execution remains disabled, and MNT-I04B remains pending; neither status is
+changed by this design record.
+
+After restoration, preserve a protected evidence record outside the disposable PostgreSQL
+infrastructure. It must remain available and be checked after disposable container, network, volume,
+credential, and temporary-artifact cleanup. Record ciphertext/artifact verification, isolated cluster
+identity, restore completion and validation, timestamps, and cleanup inventory; exclude credentials,
+password hashes, and database payload.
+
+Before the first persistent role/ACL/HBA mutation, separately capture and verify protected rollback
+snapshots for: (1) role attributes and memberships, excluding password hashes; (2) cluster-wide and
+per-database ACLs, including PUBLIC, schema/object grants, and template databases; and (3) active HBA
+files, include relationships, ownership, modes, and relevant metadata. These snapshots support
+reviewed, scoped rollback only; never blindly restore a whole-cluster snapshot over later state.
+
+The current blockers are STOR-07–12 and external age-key custody, the not-yet-performed encrypted
+pre-migration backup and isolated restoration, durable retained restoration evidence, the three
+pre-change rollback snapshots, and separate owner authorization for each database change. The
+recovery role must be separately authorized and created before migration `8d3f0b2a1c74`; its
+conditional grants are not applied retroactively by this design. No database or storage operation
+was performed by this documentation update.

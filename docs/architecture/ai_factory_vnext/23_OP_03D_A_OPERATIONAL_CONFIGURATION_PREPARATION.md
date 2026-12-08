@@ -889,3 +889,152 @@ inode `33425836`, with its checked metadata unchanged. Effective UID 993 travers
 access, and `postgres` child-stat checks were denied. The correction addressed only unmounted
 mountpoint protection; it does not accept a mounted volume, MNT-I04B, operational backups, or
 STOR-07–12. `P01-T03` remains **PARTIAL — ACCEPTANCE PENDING**.
+
+## OP-05 database baseline and reconciliation record (planning status)
+
+This addendum consolidates OP-05A, OP-05C1–C4, OP-05D1, and the accepted OP-05D2 design. It
+distinguishes owner-reported/read-only operational evidence from proposals and design acceptance.
+It records no database mutation, role/ACL/HBA change, migration, backup, or restore.
+
+### Evidence and current database inventory
+
+| Item | Recorded result | Evidence class |
+|---|---|---|
+| PostgreSQL target | PostgreSQL 18.7; host-published endpoint `127.0.0.1:55432`; database `ent3_dev`; login used for bootstrap inventory `ent3_bootstrap` | OP-05C1–C4 owner-reported read-only verification |
+| Persistent cluster identity | `pg_controldata` system identifier `7715809776317497387`; pinned for proposed SQL sessions | Independently obtained operational identity evidence, owner-reported |
+| Bootstrap authentication | Protected bootstrap credential passed the accepted metadata/format check; authentication succeeded through the protected file procedure | Owner-reported; no value or digest recorded |
+| Direct migrator login | Database CONNECT, CREATE, and TEMPORARY were true; only non-system schema was `public`, owned by `pg_database_owner`; migrator had USAGE and CREATE there | OP-05C4 owner-reported read-only result |
+| ENT3 application state | No ENT3 application relations; `ent3` schema absent; Alembic metadata absent | OP-05C3/4 owner-reported read-only results |
+| Database inventory | `ent3_dev`, `ent3_test`, `ent3_t03fresh`, and `ent3_t03upgrade` were present in the reported inventory | OP-05D1 accepted read-only baseline |
+| Existing roles | Thirteen `ent3_*` roles were returned by the inventory. All twelve existing expected roles matched their recorded attributes. `ent3_recovery_service` and `ent3_backup` were absent. | OP-05D1 accepted role inventory; future-role absence is not a provisioning failure at this stage |
+| Memberships | Existing memberships reported with `ADMIN=false`, `INHERIT=false`, `SET=true` | OP-05D1 accepted read-only baseline |
+| Database ownership | `ent3_dev` was owned by `ent3_migrator` | OP-05D1 accepted read-only baseline |
+| PUBLIC database privileges | `PUBLIC CONNECT` remained on `postgres` and both template databases. `PUBLIC TEMPORARY` remained on the four listed ENT3 databases and `postgres`. | OP-05D1 accepted read-only baseline; see discrepancy correction below |
+| `pg_control_system()` | `EXECUTE` was effective through `PUBLIC`; direct migrator login was able to execute it. | OP-05C3/4 and OP-05D1 accepted read-only findings |
+
+The role inventory and privilege results describe the observed cluster at the OP-05D1 check. They
+are not authorization to change existing principals, memberships, database ownership, PUBLIC ACLs,
+or HBA configuration. The read-only inventory did not establish the presence or absence of
+application payload data beyond the explicitly reported relation inventory; it does not waive the
+pre-migration backup and restoration gate.
+
+### OP-05 preparation and correction history
+
+- **OP-05A** reviewed the accepted recovery/backup contracts, migration requirements, role boundaries,
+  and P01-T04/T05 dependencies. It identified that the recovery role must exist before migration
+  `8d3f0b2a1c74` can apply its conditional recovery-service grants.
+- **OP-05C1–C4** established the pinned cluster identifier, corrected the host-published versus
+  container-internal endpoint distinction, applied read-only SQL session safety requirements, and
+  verified bootstrap and direct migrator login behavior without changing privileges. Alembic
+  metadata was explicitly reported absent, not invalid.
+- **OP-05D1** completed the accepted role, membership, database, schema, object, and effective
+  privilege inventory. Its SQL defects were corrected and isolated PostgreSQL 18.7 compatibility
+  was reported before the owner accepted the baseline.
+- **OP-05D2** is accepted at design level only. DB-REC-C01–C08 require preserving the observed
+  baseline, assessing cluster-wide impact before any PUBLIC ACL change, and completing encrypted
+  backup plus isolated restoration before any permanent role, ACL, or HBA mutation.
+
+The **DB-PRE-C01–C32** history records successive read-only preflight corrections, not 32 changes to
+the live database. The accepted correction history covers protected credential format/metadata and
+descriptor-bound reads; independently pinned cluster identity and safe read-only session settings;
+complete catalog/effective-privilege coverage; correct Alembic metadata and search-path handling;
+startup safety and identity checks for every SQL session; safe handling of absent future roles and
+cross-database dependency identifiers; preservation of sensitive-output filtering; accurate SQL
+ordering and completion markers; and restoration of the accepted authentication wrapper, credential
+stability checks, and full privilege/Alembic inventories in the consolidated procedure. The final
+OP-05D1 inventory was accepted only after the standalone summaries carried explicit completion
+markers. No credentials, password hashes, or credential digests are reproduced here.
+
+For traceability, the identified later correction groups include: **C07–C14**—independent
+`pg_controldata` identity, startup safety settings, all-schema/effective privilege and shared
+dependency inventory, correct Alembic search-path and candidate handling, identity gates on each
+SQL session, and validation of Alembic relation location/type/ownership; **C15–C20**—committed
+credential filenames, ancestor protection, credential metadata/format/stability, descriptor-bound
+ACL checks and descriptor-based credential reads; **C21–C26**—sensitive configuration filtering,
+host/container endpoint distinction, separate successful session markers, source-based expected-role
+comparison, `pg_control_system()` privilege provenance, and qualified SQL ordering expressions;
+**C27–C32**—restoration of descriptor-bound authentication checks, effective privilege coverage,
+safe absent-future-role handling, complete Alembic/search-path evidence, both session identities, and
+validation of failure paths against isolated PostgreSQL 18.7. These describe preparation-command
+corrections only; they do not imply any database mutation.
+
+### Proposed requirements versus accepted design
+
+`DB-OP01`–`DB-OP12` are **proposed operational requirements** carried by OP-05 planning. They are
+not asserted to be previously committed normative requirements. OP-05D2's accepted design applies
+least-privilege and effective-access review to the future recovery and backup roles, database ACLs,
+PUBLIC grants, and HBA isolation while preserving existing principals and databases. It does not
+authorize execution or make these proposed controls operationally accepted.
+
+The accepted **DB-REC-C01–C08** planning corrections are:
+
+| Correction | Accepted design treatment |
+|---|---|
+| C01 | Defer revoking PUBLIC EXECUTE on `pg_control_system()` absent separate justification and approval. |
+| C02 | Assess the exact cluster-wide ACL impact and preserve existing principals and template-database behavior. |
+| C03 | Resolve bootstrap without premature permanent backup-role provisioning: use the existing bootstrap path for the separately authorized encrypted pre-migration backup, subject to complete-read preflight. |
+| C04 | Provide the full ordered provisioning sequence, rollback approach, verification matrix, and owner decision gates. |
+| C05 | Classify DB-OP01–12 as proposed operational requirements, not previously committed normative requirements. |
+| C06 | Complete encrypted backup and isolated restoration before any permanent role, ACL, or HBA change. |
+| C07 | Preserve protected restoration evidence after disposable infrastructure cleanup. |
+| C08 | Capture separate protected role, ACL, and HBA rollback snapshots; exclude password hashes from the role snapshot. |
+
+### PUBLIC CONNECT discrepancy and correction
+
+An earlier paragraph in this report says read-only catalog verification found `PUBLIC CONNECT`
+revoked on every connectable database. That statement describes the **disposable VAL-04 regression
+cluster**, not the persistent PostgreSQL cluster on port 55432. OP-05D1 later established that the
+persistent cluster still has `PUBLIC CONNECT` on `postgres` and both template databases. The two
+records concern different clusters; the earlier wording was too broad and must not be used as live
+cluster evidence. Current persistent-cluster status is the OP-05D1 inventory above.
+
+Revocation of `PUBLIC EXECUTE` on `pg_control_system()` is deferred unless a separately justified,
+impact-reviewed change is approved. Any future cluster-wide ACL proposal must enumerate the affected
+databases, including `postgres`, `template0`, and `template1`, effective principals, application and
+maintenance connections, cloning behavior, and required explicit grants. Existing databases,
+roles, memberships, and template behavior must be preserved unless each change is separately
+approved. No broad `REVOKE` is authorized by this report.
+
+### Accepted OP-05D2 backup-first design and execution boundary
+
+The accepted sequence is: (1) read-only identity and completeness preflight using the existing
+bootstrap path, without provisioning `ent3_backup`; (2) create and verify a separately authorized,
+encrypted pre-migration backup; (3) restore it into an isolated disposable PostgreSQL environment
+and verify the restored database; (4) retain protected restoration evidence outside the disposable
+infrastructure and verify that it remains available after cleanup; (5) capture and verify three
+separate protected rollback snapshots—role attributes/memberships **without password hashes**,
+cluster/database/schema/object ACLs including PUBLIC and template databases, and active HBA files,
+includes, and metadata; only then (6) after separate authorization, begin permanent role, ACL, or
+HBA changes.
+
+The restoration evidence is to record artifact verification, isolated cluster identity, restore
+completion and validation, timestamps, and disposable-resource cleanup, without credentials or
+database payload. Rollback snapshots are evidence for reviewed, scoped compensation; they are not
+authorization for wholesale restoration over intervening changes. Any rollback must compare the
+current state to the snapshot and reverse only the authorized change set.
+
+The `ent3_recovery_service` role must be separately authorized and created before migration
+`8d3f0b2a1c74` is applied, so the migration's conditional grants can take effect. Its absence from
+the current database is expected before provisioning. `ent3_backup` is not a prerequisite for the
+one-off bootstrap backup and must not be provisioned prematurely. Later backup-role provisioning,
+ACL changes, and HBA changes each require their own review and authorization after the backup/restore
+gate.
+
+### Remaining blockers and acceptance state
+
+| Blocker | Current status |
+|---|---|
+| Encrypted backup storage and LUKS/STOR work | STOR-07–12 deliberately deferred; encrypted volume absent |
+| Age-key custody and usable recipient | External encrypted removable custody remains unresolved/unavailable for the planned operation |
+| Pre-migration encrypted backup | Not performed or accepted; bootstrap completeness must be confirmed in the authorized preflight |
+| Isolated restoration | Not performed or accepted; must precede permanent database changes |
+| Retained restoration evidence | Not yet produced; must survive disposable-cluster cleanup |
+| Protected rollback snapshots | Not yet captured; three separate snapshots required before any persistent role/ACL/HBA change |
+| MNT-I04B / operational backup acceptance | Pending; operational backup execution remains disabled |
+| Permanent database role/ACL/HBA changes and migration | Not authorized or performed; recovery role must precede migration `8d3f0b2a1c74` |
+| Owner authorization and execution gates | Separate authorization is required for the one-off backup/restore, snapshot capture, role provisioning, ACL changes, HBA changes, migration, and any activation |
+
+This addendum records accepted planning and previously reported read-only evidence only. It does not
+change source, credentials, database state, roles, memberships, ACLs, HBA configuration, storage, or
+service state. Operational backups remain disabled and `P01-T03` remains **PARTIAL — ACCEPTANCE
+PENDING**.

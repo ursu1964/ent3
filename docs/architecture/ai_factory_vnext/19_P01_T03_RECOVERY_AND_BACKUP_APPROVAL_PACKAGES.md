@@ -1624,3 +1624,42 @@ contract, historical event records were untouched, and dependency versions/hashe
 VAL-04 is isolated regression acceptance only. Protected 0.3.0 release operations and service
 activation remain separate approvals. Operational backups remain disabled and `P01-T03` remains
 **PARTIAL — ACCEPTANCE PENDING**.
+
+## OP-05D2 database baseline and backup-first sequencing clarification
+
+The OP-05D2 reconciliation is accepted at design level only. Its DB-OP01–12 controls are proposed
+operational requirements, not previously committed normative requirements and not execution
+authorization. OP-05A, OP-05C1–C4, and OP-05D1 findings are consolidated in
+`23_OP_03D_A_OPERATIONAL_CONFIGURATION_PREPARATION.md`.
+
+The accepted persistent-cluster read-only baseline reported PostgreSQL 18.7 at host-published
+`127.0.0.1:55432`, cluster system identifier `7715809776317497387`, and database `ent3_dev`. The
+inventory found no ENT3 schema, application relations, or Alembic metadata; it listed
+`ent3_dev`, `ent3_test`, `ent3_t03fresh`, and `ent3_t03upgrade`. Twelve existing expected roles
+matched; `ent3_recovery_service` and `ent3_backup` were absent. `PUBLIC CONNECT` remained on
+`postgres` and both template databases, and `PUBLIC TEMPORARY` remained on the four listed ENT3
+databases and `postgres`. `pg_control_system()` EXECUTE was effective through PUBLIC. These are
+read-only observations, not approved changes.
+
+The earlier `PUBLIC CONNECT`-revoked result in the VAL-04 evidence is for its disposable regression
+cluster, not the persistent cluster. No cluster-wide PUBLIC ACL mutation is authorized here. Any
+future proposal must inventory and preserve existing principals, databases, and template behavior;
+revocation of PUBLIC EXECUTE on `pg_control_system()` is specifically deferred absent separate
+justification and approval.
+
+Before any permanent role, ACL, or HBA change, the accepted order requires a separately authorized
+encrypted pre-migration backup using the existing bootstrap path (without premature creation of
+`ent3_backup`), successful restore and validation in an isolated disposable PostgreSQL environment,
+and protected restoration evidence retained and checked after disposable-resource cleanup. Before
+the first persistent change, capture three separate protected rollback snapshots: role attributes
+and memberships without password hashes; cluster/database/schema/object ACLs including PUBLIC and
+both templates; and active HBA files, includes, and metadata. These snapshots support reviewed,
+scoped compensation only, not blind whole-cluster restoration.
+
+After the backup/restore gate and separate authorization, create `ent3_recovery_service` before
+migration `8d3f0b2a1c74`, whose conditional grants require that role to exist. The backup role is not
+needed for the one-off bootstrap backup. Permanent role provisioning, ACL changes, HBA changes,
+migration, and service activation remain distinct authorization gates. STOR-07–12, age-key custody,
+the encrypted pre-migration backup, isolated restoration, retained evidence, rollback snapshots, and
+MNT-I04B remain blockers; operational backups remain disabled and P01-T03 remains **PARTIAL —
+ACCEPTANCE PENDING**.
