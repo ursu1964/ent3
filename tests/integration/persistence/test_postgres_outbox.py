@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 from sqlalchemy import event as sqlalchemy_event
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from ent3.persistence.config import DatabaseSettings, make_session_factory
@@ -90,6 +90,12 @@ def test_task_event_outbox_commit_and_durable_idempotency() -> None:
     key = f"integration:{uuid4()}"
     try:
         with UnitOfWork(sessions, context) as uow:
+            assert (
+                uow.session.scalar(
+                    text("SELECT row_security_active('ent3.lifecycle_events'::regclass)")
+                )
+                is True
+            )
             first = TaskRepository(uow.session, context).create_with_outbox(
                 submitter_id=principal_id,
                 idempotency_key=key,

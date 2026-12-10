@@ -378,18 +378,85 @@ def _evidence(case: ConsumptionCase) -> tuple[object, ...]:
         ).fetchone()
 
 
-def _wait_for_lock(application_name: str) -> None:
-    deadline = time.monotonic() + 5
-    with _connect("ent3_bootstrap") as connection:
+def _worker_failure_detail(
+    label: str, worker_errors: queue.Queue[BaseException]
+) -> str:
+    try:
+        error = worker_errors.get_nowait()
+    except queue.Empty:
+        return f"{label} worker completed before the expected lock wait"
+    return f"{label} worker raised {type(error).__name__}: {error}"
+
+
+def _await_worker_backend_pid(
+    label: str,
+    *,
+    ready_pids: queue.Queue[int],
+    worker_done: threading.Event,
+    worker_errors: queue.Queue[BaseException],
+    deadline: float,
+) -> int:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                f"{label} worker did not report backend readiness within five seconds"
+            )
+        try:
+            return ready_pids.get(timeout=min(remaining, 0.02))
+        except queue.Empty:
+            if worker_done.is_set():
+                raise AssertionError(_worker_failure_detail(label, worker_errors)) from None
+
+
+def _wait_for_lock(
+    application_name: str,
+    *,
+    worker_pid: int,
+    holder_pid: int,
+    worker_done: threading.Event,
+    worker_errors: queue.Queue[BaseException],
+    deadline: float,
+) -> None:
+    last_observation: tuple[object, ...] | None = None
+    observer = _connect("ent3_bootstrap")
+    observer.autocommit = True
+    try:
         while time.monotonic() < deadline:
-            row = connection.execute(
-                "SELECT wait_event_type FROM pg_catalog.pg_stat_activity WHERE application_name=%s",
+            row = observer.execute(
+                "SELECT pid, state, wait_event_type, wait_event, "
+                "pg_catalog.pg_blocking_pids(pid) "
+                "FROM pg_catalog.pg_stat_activity WHERE application_name=%s",
                 (application_name,),
             ).fetchone()
-            if row is not None and row[0] == "Lock":
-                return
-            time.sleep(0.02)
-    raise AssertionError(f"connection {application_name} did not reach the lock wait")
+            last_observation = row
+            if row is not None:
+                observed_pid, state, wait_type, _wait_event, blockers = row
+                if observed_pid != worker_pid:
+                    raise AssertionError(
+                        f"{application_name} backend PID changed: expected {worker_pid}, "
+                        f"observed {observed_pid}"
+                    )
+                if state == "active" and wait_type == "Lock":
+                    if set(blockers) != {holder_pid}:
+                        raise AssertionError(
+                            f"{application_name} is blocked by {blockers!r}; "
+                            f"expected only holder PID {holder_pid}"
+                        )
+                    return
+            if worker_done.is_set():
+                raise AssertionError(
+                    f"{_worker_failure_detail(application_name, worker_errors)}; "
+                    f"worker PID={worker_pid}, holder PID={holder_pid}, "
+                    f"last observation={last_observation!r}"
+                )
+            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+    finally:
+        observer.close()
+    raise AssertionError(
+        f"{application_name} worker PID {worker_pid} was not observed blocked by "
+        f"holder PID {holder_pid} within five seconds; last observation={last_observation!r}"
+    )
 
 
 def test_recovery_service_role_is_restricted_and_success_is_atomic() -> None:
@@ -600,24 +667,71 @@ def _assert_expiry_after_lock_wait(
     case: ConsumptionCase, application_name: str, *, expected: str
 ) -> None:
     locker = _connect("ent3_recovery_service")
-    locker.execute("SELECT pg_advisory_xact_lock(484821117083)")
+    try:
+        holder_pid = locker.execute("SELECT pg_backend_pid()").fetchone()[0]
+        locker.execute("SELECT pg_advisory_xact_lock(484821117083)")
+    except BaseException:
+        locker.close()
+        raise
     result_queue: queue.Queue[tuple[object, ...]] = queue.Queue()
-    worker = threading.Thread(
-        target=lambda: result_queue.put(_consume(case, application_name=application_name)),
-        daemon=True,
-    )
+    ready_pids: queue.Queue[int] = queue.Queue()
+    worker_errors: queue.Queue[BaseException] = queue.Queue()
+    worker_done = threading.Event()
+    deadline = time.monotonic() + 5
+
+    def consume_worker() -> None:
+        connection: psycopg.Connection | None = None
+        try:
+            connection = _connect("ent3_recovery_service", application_name=application_name)
+            connection.autocommit = True
+            worker_pid = connection.execute("SELECT pg_backend_pid()").fetchone()[0]
+            ready_pids.put(worker_pid)
+            result_queue.put(_consume(case, connection=connection))
+        except BaseException as error:
+            worker_errors.put(error)
+        finally:
+            try:
+                if connection is not None:
+                    connection.close()
+            finally:
+                worker_done.set()
+
+    worker = threading.Thread(target=consume_worker, daemon=True)
     worker.start()
     try:
-        _wait_for_lock(application_name)
+        worker_pid = _await_worker_backend_pid(
+            application_name,
+            ready_pids=ready_pids,
+            worker_done=worker_done,
+            worker_errors=worker_errors,
+            deadline=deadline,
+        )
+        _wait_for_lock(
+            application_name,
+            worker_pid=worker_pid,
+            holder_pid=holder_pid,
+            worker_done=worker_done,
+            worker_errors=worker_errors,
+            deadline=deadline,
+        )
         time.sleep(0.8)
         locker.commit()
         worker.join(timeout=5)
         assert not worker.is_alive()
+        assert worker_errors.empty(), _worker_failure_detail(application_name, worker_errors)
         assert result_queue.get_nowait()[0] == expected
         assert _evidence(case)[5:8] == (0, 0, 0)
     finally:
-        locker.rollback()
-        locker.close()
+        try:
+            locker.rollback()
+        finally:
+            try:
+                locker.close()
+            finally:
+                worker.join(timeout=5)
+                assert not worker.is_alive(), (
+                    f"{application_name} worker survived lock-holder cleanup"
+                )
 
 
 def test_independent_sessions_serialize_single_use_consumption() -> None:
@@ -645,6 +759,7 @@ def test_independent_sessions_serialize_single_use_consumption() -> None:
 def test_revocation_and_consumption_serialize_in_both_orders() -> None:
     revoked_first = _seed_case()
     app = _connect("ent3_app")
+    app_backend_pid = app.execute("SELECT pg_backend_pid()").fetchone()[0]
     app.execute(
         "SELECT set_config('ent3.tenant_id', %s, true), set_config('ent3.project_id', %s, true)",
         (str(revoked_first.tenant_id), str(revoked_first.project_id)),
@@ -658,21 +773,63 @@ def test_revocation_and_consumption_serialize_in_both_orders() -> None:
     )
     waiting_name = f"revoke-first-consumer-{uuid4()}"
     result_queue: queue.Queue[tuple[object, ...]] = queue.Queue()
-    worker = threading.Thread(
-        target=lambda: result_queue.put(_consume(revoked_first, application_name=waiting_name)),
-        daemon=True,
-    )
+    ready_pids: queue.Queue[int] = queue.Queue()
+    worker_errors: queue.Queue[BaseException] = queue.Queue()
+    worker_done = threading.Event()
+
+    def consume_worker() -> None:
+        connection: psycopg.Connection | None = None
+        try:
+            connection = _connect("ent3_recovery_service", application_name=waiting_name)
+            connection.autocommit = True
+            backend_pid = connection.execute("SELECT pg_backend_pid()").fetchone()[0]
+            ready_pids.put(backend_pid)
+            result_queue.put(_consume(revoked_first, connection=connection))
+        except BaseException as error:
+            worker_errors.put(error)
+        finally:
+            if connection is not None:
+                connection.close()
+            worker_done.set()
+
+    worker = threading.Thread(target=consume_worker, daemon=True)
+    deadline = time.monotonic() + 5
     worker.start()
-    _wait_for_lock(waiting_name)
-    app.commit()
-    worker.join(timeout=5)
-    app.close()
-    assert not worker.is_alive()
+    lock_observed = False
+    try:
+        worker_backend_pid = _await_worker_backend_pid(
+            waiting_name,
+            ready_pids=ready_pids,
+            worker_done=worker_done,
+            worker_errors=worker_errors,
+            deadline=deadline,
+        )
+        _wait_for_lock(
+            waiting_name,
+            worker_pid=worker_backend_pid,
+            holder_pid=app_backend_pid,
+            worker_done=worker_done,
+            worker_errors=worker_errors,
+            deadline=deadline,
+        )
+        lock_observed = True
+    finally:
+        try:
+            if lock_observed:
+                app.commit()
+            else:
+                app.rollback()
+        finally:
+            app.close()
+            worker.join(timeout=5)
+            assert not worker.is_alive(), "consumer worker survived lock-holder cleanup"
+    assert worker_errors.empty(), "consumer worker raised before producing its result"
     assert result_queue.get_nowait()[0] == "revoked"
     assert _evidence(revoked_first)[5:8] == (0, 0, 0)
 
     consumed_first = _seed_case()
     service = _connect("ent3_recovery_service")
+    service_backend_pid = service.execute("SELECT pg_backend_pid()").fetchone()[0]
     service.execute(
         "SELECT set_config('ent3.tenant_id', %s, true), set_config('ent3.project_id', %s, true)",
         (str(consumed_first.tenant_id), str(consumed_first.project_id)),
@@ -687,26 +844,71 @@ def test_revocation_and_consumption_serialize_in_both_orders() -> None:
     )
     revoke_name = f"consume-first-revoker-{uuid4()}"
     revoke_queue: queue.Queue[str] = queue.Queue()
+    revoke_ready_pids: queue.Queue[int] = queue.Queue()
+    revoke_errors: queue.Queue[BaseException] = queue.Queue()
+    revoke_done = threading.Event()
 
     def revoke_worker() -> None:
-        with _connect("ent3_app", application_name=revoke_name) as revoke_connection:
-            revoke_connection.execute(
-                "SELECT set_config('ent3.tenant_id', %s, true), "
-                "set_config('ent3.project_id', %s, true)",
-                (str(consumed_first.tenant_id), str(consumed_first.project_id)),
-            )
-            value = revoke_connection.execute(
-                "SELECT ent3.transition_approval(%s,'approved','revoked',%s,'test_revocation',%s)",
-                (consumed_first.approval_id, consumed_first.approver_id, consumed_first.revision),
-            ).fetchone()[0]
-            revoke_queue.put(value)
+        revoke_connection: psycopg.Connection | None = None
+        try:
+            revoke_connection = _connect("ent3_app", application_name=revoke_name)
+            revoke_connection.autocommit = True
+            backend_pid = revoke_connection.execute("SELECT pg_backend_pid()").fetchone()[0]
+            revoke_ready_pids.put(backend_pid)
+            with revoke_connection.transaction():
+                revoke_connection.execute(
+                    "SELECT set_config('ent3.tenant_id', %s, true), "
+                    "set_config('ent3.project_id', %s, true)",
+                    (str(consumed_first.tenant_id), str(consumed_first.project_id)),
+                )
+                value = revoke_connection.execute(
+                    "SELECT ent3.transition_approval(%s,'approved','revoked',%s,"
+                    "'test_revocation',%s)",
+                    (
+                        consumed_first.approval_id,
+                        consumed_first.approver_id,
+                        consumed_first.revision,
+                    ),
+                ).fetchone()[0]
+                revoke_queue.put(value)
+        except BaseException as error:
+            revoke_errors.put(error)
+        finally:
+            if revoke_connection is not None:
+                revoke_connection.close()
+            revoke_done.set()
 
     revoker = threading.Thread(target=revoke_worker, daemon=True)
+    deadline = time.monotonic() + 5
     revoker.start()
-    _wait_for_lock(revoke_name)
-    service.commit()
-    service.close()
-    revoker.join(timeout=5)
-    assert not revoker.is_alive()
+    lock_observed = False
+    try:
+        revoker_backend_pid = _await_worker_backend_pid(
+            revoke_name,
+            ready_pids=revoke_ready_pids,
+            worker_done=revoke_done,
+            worker_errors=revoke_errors,
+            deadline=deadline,
+        )
+        _wait_for_lock(
+            revoke_name,
+            worker_pid=revoker_backend_pid,
+            holder_pid=service_backend_pid,
+            worker_done=revoke_done,
+            worker_errors=revoke_errors,
+            deadline=deadline,
+        )
+        lock_observed = True
+    finally:
+        try:
+            if lock_observed:
+                service.commit()
+            else:
+                service.rollback()
+        finally:
+            service.close()
+            revoker.join(timeout=5)
+            assert not revoker.is_alive(), "revocation worker survived lock-holder cleanup"
+    assert revoke_errors.empty(), "revocation worker raised before producing its result"
     assert revoke_queue.get_nowait() == "state_conflict"
     assert _evidence(consumed_first)[:3] == ("consumed", consumed_first.revision + 1, 0)

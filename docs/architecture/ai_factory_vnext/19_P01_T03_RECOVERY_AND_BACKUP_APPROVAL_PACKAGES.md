@@ -1663,3 +1663,128 @@ migration, and service activation remain distinct authorization gates. STOR-07�
 the encrypted pre-migration backup, isolated restoration, retained evidence, rollback snapshots, and
 MNT-I04B remain blockers; operational backups remain disabled and P01-T03 remains **PARTIAL —
 ACCEPTANCE PENDING**.
+
+## PERS-S01-F lifecycle-event RLS security acceptance (2026-12-10)
+
+### Finding and accepted remediation
+
+The PERS-S01 source investigation classified the `lifecycle_events` RLS omission as **HIGH**. The
+confirmed pre-fix reproduction upgraded a disposable database only to `ad4c2b9e6f10`, observed
+`relrowsecurity=false` and `relforcerowsecurity=false`, inserted events for multiple scopes, and
+connected as `ent3_app` without setting tenant/project context. A query for a known event in another
+tenant returned one row. The original schema migration created the relation; the role/security
+migration granted `SELECT, INSERT, UPDATE` to `ent3_app` and created two global-event policies, but
+did not enable RLS on `lifecycle_events`. Those policies therefore did not constrain ordinary table
+access. This is a confirmed isolated PostgreSQL reproduction of the source-level vulnerability,
+not evidence that the persistent `ent3_dev` database had been migrated or exploited.
+
+The accepted forward-only remediation is migration `e9c4a71d6b20`, parent
+`ad4c2b9e6f10`. It refuses an unrecognized pre-migration table, role, owner, policy, privilege, or
+membership state; enables and forces RLS; installs the six approved permissive/restrictive policies;
+removes table-level and column-level `UPDATE` from `ent3_app`; and verifies the effective privilege
+boundary. The scoped application path permits only correctly scoped reads/appends. The global reader
+capability remains `SELECT` only; the global writer remains `INSERT` only, with global-row scope
+guards. `INSERT ... RETURNING` is denied for the insert-only writer because it would require
+`SELECT`. The migration preserves the separate retention, recovery, and backup boundaries and
+refuses a downgrade that would restore the vulnerable access state. It does not silently reverse the
+security change.
+
+### Isolated acceptance evidence
+
+The authorized disposable PostgreSQL 18.7 run used cluster system identifier
+`7717143328662990891`, internal endpoint `ent3-pg:5432`, and run
+`20261209T032929Z_4bcb82ac`. It rejected persistent identifier `7715809776317497387` and the
+persistent endpoint `127.0.0.1:55432`. Fresh and upgrade-path databases reached migration head
+`e9c4a71d6b20`. The focused lifecycle migration module passed 8/8; its coverage included the
+pre-fix reproduction, catalog and policy assertions, cross-tenant and same-tenant/cross-project
+isolation, missing/malformed/reset scope context, global-role access and write boundaries, effective
+privileges, backup-role reads and denied writes, atomic rollback after injected DDL failure, and
+forward-only downgrade protection. The focused revocation/consumption serialization test passed
+1/1; the recovery-consumption module passed 11/11 after corrections. The final complete isolated
+regression run then passed 265 tests, with the one approved ISO-D15 skip described below. No
+permanent database connection or mutation was part of these runs.
+
+The migration test correction history is retained: the effective-privilege assertion originally
+produced 29 positional observations against a 27-entry expected tuple. The missing expected values were
+made explicit as separately named role/privilege assertions, without dropping any of the 29 checks.
+The policy normalizer was corrected to preserve SQL literal contents and to distinguish casts,
+operators, quoted values, and logical grouping; the added regression test is the sole node added when
+the collected inventory increased from 265 to 266. Recovery lock tests retain the five-second
+deadline and now check worker readiness, exact backend blocking, fresh observations, outcomes and
+cleanup. The final E501 change was formatting-only and AST-equivalent.
+
+### Regression and filesystem-specific result
+
+The accepted full run used runner image
+`sha256:6eaf83a15fd64163d637a4a151158bf9ceae2332bea08eddc43bc09b9eb01f39` and source-manifest
+SHA-256 `1fe934f687c1af484dd446de96781dfc1b439067aea94d05ac6e8ffe54c23d8e`. It collected 266
+tests: **265 passed, 1 skipped, 0 failed, 0 errors**, pytest exit 0. There were no deselections or
+expected failures. The run emitted ten Alembic `path_separator` deprecation warnings. The sole skip was
+`tests/unit/persistence/test_backup.py::test_tmpfs_capacity_rejects_persistent_restore_scratch`
+because the isolated runner's temporary filesystem was already tmpfs (ISO-D15). The exact test was
+then run separately with the existing host Python environment and an explicit temporary directory
+verified as ext4; it collected 1 and passed 1, with no skip or failure. Thus all **266 distinct test
+cases passed across the two authorized environments**; this combined statement does not turn the
+container's approved skip into a pass in that run.
+
+The full-run execution log is
+`/tmp/ent3-full-regression-20261210-r3/execution-full.log`, SHA-256
+`f32182cc31618392b2c963319910359f3d18c3661f42cc9afbfb397c6e2c3b73`. The host-ext4 test log is
+`/tmp/ent3-isod15-host-ext4-20261210-run1/test.log`, SHA-256
+`fa9e3533b35a88a74556fc57accd42b610c5a67e044c34d241f8e2084e3d687e`. The last focused recovery
+run log is `/tmp/ent3-recovery-final-20261210-r1/execution-full.log`, SHA-256
+`4014351ca023107f48f293f7c565ed6539a07dfeb1bc410d762b8488a54e8019`. Logs are protected
+run evidence; they contain no credential values.
+
+### Canonical acceptance reconciliation
+
+The canonical definitions in `P01-T03.md` are unchanged. This table records the PERS-S01 evidence
+against those definitions; a pass in the isolated test environment is not permanent database or
+deployment acceptance.
+
+| Criterion | PERS-S01-F result and boundary |
+|---|---|
+| DB-S05 | **PASS for isolated lifecycle-event RLS acceptance.** Forced RLS, transaction-local scope, least-privilege application access, scoped/global policy separation and negative role/context cases were verified. DB-S05 remains an operational control requirement; permanent provisioning and runtime integration are not accepted here. |
+| PG-A01 | **PERS-S01 migration increment PASS, isolated.** Fresh and upgrade paths reached the single tested head `e9c4a71d6b20`; migration catalog/privilege assertions passed. This evidence does not independently claim the full canonical ORM-metadata comparison or production/permanent migration acceptance. |
+| PG-A03 | **PERS-S01 `lifecycle_events` slice PASS, isolated.** The full suite and focused RLS cases exercise the tenant/project, context, role, global-event, and protected-table boundaries relevant to this correction. This run does not independently re-adjudicate every clause in canonical PG-A03; the earlier Report 19 “PASS, reported” entry is not upgraded to permanent or operational acceptance. |
+| DB-A04 | **PERS-S01 evidence supports the `lifecycle_events` portion of its canonical PG-A03 mapping only.** This addendum does not reissue full DB-A04 acceptance or claim permanent `ent3_dev`/operational tenant-isolation acceptance. |
+| DB-A14 | **PENDING.** No encrypted backup, isolated restoration, restore-epoch/replay-invalidation drill, or protected restoration evidence was produced by PERS-S01-F. A passing test suite is not backup/restore evidence. |
+
+### Fingerprints, execution history, and remaining gates
+
+The final accepted runner and manifest are identified above. The four accepted source candidates have
+these SHA-256 fingerprints:
+
+| Candidate | SHA-256 |
+|---|---|
+| `migrations/versions/e9c4a71d6b20_force_lifecycle_event_rls.py` | `d3d862cfbb14476c73ab1171ae54d07def1de51158405f901bc4b316109dcba1` |
+| `tests/integration/persistence/test_postgres_lifecycle_rls_migration.py` | `cbb7fd200cec66b116200ff6e9b5d5ade5ec0ec41520d842072d8e22f11e4470` |
+| `tests/integration/persistence/test_postgres_outbox.py` | `a9ded6ba9ad55fea1693f026afb60d841b9d3eef1555c6622d626f8a3d7299bf` |
+| `tests/integration/persistence/test_postgres_recovery_consumption.py` | `8daae8b6514f27938621434efc6253a4698cf060ebdf3ca0b06c5a15df9eb847` |
+
+Historical failed attempts remain part of the evidence trail and are not represented as final
+passes: an early lifecycle run was all-skipped because its required enable flag was absent; an
+initial test harness collection-count parser rejected valid pytest output; an early inventory
+expected 265 rather than 266 until the added normalization test was reconciled; and the HOME runtime
+check initially rejected the mountinfo `size=65536k` representation before the approved
+container-local 64 MiB tmpfs configuration was verified. An earlier lock observation timed out;
+the corrected test retained its original five-second deadline and passed in the accepted run. No
+retry was counted as the first successful result without preserving the earlier failure evidence.
+
+The final image has a recorded derivative-build/source-manifest chain and owner acceptance. Earlier
+runner attempts had a missing or initially unavailable authorization record; they are not used as
+the final accepted runner identity. The owner explicitly accepted the documented BuildKit
+metadata-resolver isolation limitation. Therefore this record does not claim that the builder's
+metadata resolver was independently proven to have no external network access. The disposable
+PostgreSQL runner itself had no published database port and used only synthetic credentials.
+
+PERS-S01-F accepts the migration/test candidate **at isolated security-regression scope only**. At
+this documentation checkpoint the candidate source files remain uncommitted at HEAD
+`01b9813e8ac5c3e441742f17f74b3674fd0c676b`; this report does not imply the migration is in the
+committed baseline or applied to `ent3_dev`. The known `ent3_outbox_dispatcher` role/login
+compatibility discrepancy remains unresolved. Permanent database role/ACL/HBA provisioning,
+encrypted backup and independently validated restoration, retained restore evidence, DB-A14,
+operational application/worker integration, and deployment/runtime authorization remain blocked.
+The accepted recovery and age-key custody dependencies, storage gates STOR-07–12, and MNT-I04B
+remain pending. Operational backups remain disabled. P01-T03 remains **PARTIAL — ACCEPTANCE
+PENDING**.
